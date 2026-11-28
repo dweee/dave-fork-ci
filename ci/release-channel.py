@@ -5,7 +5,7 @@ Managed source: dave-fork-ci/ci/release-channel.py. No activation or deletion.
 Only the promote command has forge write credentials.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import hashlib
 from http.client import HTTPException
@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
 import time
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
@@ -163,10 +163,22 @@ def daemon_healthy():
         return False
 
 
+DAEMON_LOCK = Lock()
+
+
 def ensure_daemon():
     """Verify the job's isolated Nix daemon; restart it once or fail with a clear category."""
     if os.environ.get('NIX_REMOTE') != 'daemon' or daemon_healthy():
         return
+    # Concurrent verification retries can all see an unhealthy daemon; only one
+    # restarts it, and the others re-check its health once it is back.
+    with DAEMON_LOCK:
+        if daemon_healthy():
+            return
+        restart_daemon()
+
+
+def restart_daemon():
     if os.environ.get('NIX_SHARED_DAEMON') == '1':
         raise CommandFailure('Shared Icicle Nix daemon is unavailable; client jobs never start a daemon', 'daemon-unavailable')
     print('Isolated Nix daemon is unhealthy; restarting it', file=sys.stderr, flush=True)
@@ -360,16 +372,23 @@ def remote_env(env, directory):
 
 
 def parallel_map(function, items, workers):
-    """Ordered results of function over items; the first failure cancels queued work and is raised."""
-    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(items))))
-    try:
+    """Ordered results of function over items.
+
+    The first failure to happen cancels the members not yet started and is raised
+    once the in-flight ones finish; members are never left running behind it.
+    """
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         futures = [pool.submit(function, item) for item in items]
+        done, pending = wait(futures, return_when=FIRST_EXCEPTION)
+        failed = [f for f in futures if f in done and f.exception() is not None]
+        if failed:
+            for future in pending:
+                future.cancel()
+            wait(pending)
+            raise failed[0].exception()
         return [future.result() for future in futures]
-    except BaseException:
-        pool.shutdown(wait=True, cancel_futures=True)
-        raise
-    finally:
-        pool.shutdown(wait=True)
 
 
 def verify(roots, expected, env, archived_cache=None, archived_paths=()):
@@ -461,8 +480,9 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
 # Promotion reads narinfo metadata only. Lookups run in parallel batches; a
 # batch that contains a missing path is split until the missing path is found.
 METADATA_WORKERS = 16
-# Full-NAR verification of a release closure: one member per worker.
-VERIFY_WORKERS = 8
+# Full-NAR verification of a release closure: one member per worker. Each
+# braco/Icicle job slot reads this many NARs at once; lower it if the cache is busy.
+VERIFY_WORKERS = max(1, min(32, int(os.environ.get('CHANNEL_VERIFY_WORKERS', '8'))))
 METADATA_BATCH = 32
 SIGNATURE_BATCH = 400
 
