@@ -23,6 +23,25 @@ B = '/nix/store/' + 'b'*32 + '-dependency'
 ENTRY = {'narHash': 'sha256-'+'A'*43+'=', 'narSize': 12, 'references': []}
 
 
+
+class ParallelVerification(unittest.TestCase):
+    def test_parallel_map_keeps_order(self):
+        self.assertEqual(c.parallel_map(lambda x: x * 2, list(range(50)), 8), [x * 2 for x in range(50)])
+
+    def test_first_failure_is_raised_and_queued_members_are_not_read(self):
+        started = []
+        release = Event()
+        def member(x):
+            started.append(x)
+            if x == 0:
+                raise ValueError('Incomplete cache publication')
+            release.wait(5)
+            return x
+        with self.assertRaises(ValueError):
+            c.parallel_map(member, list(range(200)), 2)
+        release.set()
+        self.assertLess(len(started), 200)
+
 class Gates(unittest.TestCase):
     def test_metadata_mismatch_reports_fields_and_digests_without_paths(self):
         path = '/nix/store/' + 'a'*32 + '-fixture-secret'
