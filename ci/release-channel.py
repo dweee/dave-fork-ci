@@ -5,7 +5,7 @@ Managed source: dave-fork-ci/ci/release-channel.py. No activation or deletion.
 Only the promote command has forge write credentials.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import hashlib
 from http.client import HTTPException
@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
 import time
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
@@ -163,10 +163,22 @@ def daemon_healthy():
         return False
 
 
+DAEMON_LOCK = Lock()
+
+
 def ensure_daemon():
     """Verify the job's isolated Nix daemon; restart it once or fail with a clear category."""
     if os.environ.get('NIX_REMOTE') != 'daemon' or daemon_healthy():
         return
+    # Concurrent verification retries can all see an unhealthy daemon; only one
+    # restarts it, and the others re-check its health once it is back.
+    with DAEMON_LOCK:
+        if daemon_healthy():
+            return
+        restart_daemon()
+
+
+def restart_daemon():
     if os.environ.get('NIX_SHARED_DAEMON') == '1':
         raise CommandFailure('Shared Icicle Nix daemon is unavailable; client jobs never start a daemon', 'daemon-unavailable')
     print('Isolated Nix daemon is unhealthy; restarting it', file=sys.stderr, flush=True)
@@ -359,6 +371,26 @@ def remote_env(env, directory):
                 'http2 = ' + ('true' if os.environ.get('CACHE_HTTP2') == 'true' else 'false') + '\n')
 
 
+def parallel_map(function, items, workers):
+    """Ordered results of function over items.
+
+    The first failure to happen cancels the members not yet started and is raised
+    once the in-flight ones finish; members are never left running behind it.
+    """
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
+        futures = [pool.submit(function, item) for item in items]
+        done, pending = wait(futures, return_when=FIRST_EXCEPTION)
+        failed = [f for f in futures if f in done and f.exception() is not None]
+        if failed:
+            for future in pending:
+                future.cancel()
+            wait(pending)
+            raise failed[0].exception()
+        return [future.result() for future in futures]
+
+
 def verify(roots, expected, env, archived_cache=None, archived_paths=()):
     if not roots or not expected or not set(roots) <= set(expected):
         raise ValueError('Missing required output')
@@ -373,7 +405,9 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
     adopted = []
     with tempfile.TemporaryDirectory(prefix='channel-read-') as directory:
         reader = remote_env(env, directory)
-        for path, entry in list(expected.items()):
+
+        def read_member(path, entry):
+            """Select one member's origin and read and verify its NAR; returns (origin, metadata, adopted)."""
             candidates = ([archived_cache] if path in archived_paths else
                           [CACHE] if path in roots else [CACHE, UPSTREAM])
             for origin in candidates:
@@ -392,6 +426,7 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                 if remote.get(path) is None:
                     continue
                 actual = metadata(remote[path])
+                took = False
                 if actual != entry:
                     # Another publisher already holds a different build of this
                     # input-addressed path, and the cache keeps that first copy. A
@@ -404,22 +439,33 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                                                action='adopted' if adopt else 'rejected')
                     if not adopt:
                         raise ValueError('Published metadata differs from build')
-                    expected[path] = actual
-                    adopted.append(path)
+                    took = True
                 # Reads NAR bytes, verifies hash and signature; no --no-contents,
                 # local-store fallback, source build or metadata-only success.
                 run('nix', 'store', 'verify', '--store', origin, '--sigs-needed', '1', path, env=selected_reader)
-                origins[path] = origin
-                break
-            if path not in origins:
-                raise ValueError('Incomplete cache publication')
+                return origin, (actual if took else entry), took
+            raise ValueError('Incomplete cache publication')
+
+        # Every member gets exactly the same checks as before; only independent
+        # members are read concurrently. The first failure fails the proof.
+        members = list(expected.items())
+        results = parallel_map(lambda item: read_member(*item), members, VERIFY_WORKERS)
+        for (path, _), (origin, chosen, took) in zip(members, results):
+            origins[path] = origin
+            expected[path] = chosen
+            if took:
+                adopted.append(path)
     with tempfile.TemporaryDirectory(prefix='channel-recheck-') as directory:
         reader = remote_env(env, directory)
-        for path, origin in origins.items():
+
+        def recheck(item):
+            path, origin = item
             actual = metadata(info([path], reader, origin).get(path))
             if actual != expected[path]:
                 report_metadata_difference(path, roots, origin, expected[path], actual, recheck=True)
                 raise ValueError('Publication changed during verification')
+
+        parallel_map(recheck, list(origins.items()), VERIFY_WORKERS)
     if adopted:
         # The proof covers the cached metadata, so later audits of the cache match it.
         message = (f'Adopted {len(adopted)} existing signed cache realisation(s) whose bytes differ '
@@ -434,6 +480,9 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
 # Promotion reads narinfo metadata only. Lookups run in parallel batches; a
 # batch that contains a missing path is split until the missing path is found.
 METADATA_WORKERS = 16
+# Full-NAR verification of a release closure: one member per worker. Each
+# braco/Icicle job slot reads this many NARs at once; lower it if the cache is busy.
+VERIFY_WORKERS = max(1, min(32, int(os.environ.get('CHANNEL_VERIFY_WORKERS', '8'))))
 METADATA_BATCH = 32
 SIGNATURE_BATCH = 400
 

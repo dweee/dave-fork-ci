@@ -23,6 +23,70 @@ B = '/nix/store/' + 'b'*32 + '-dependency'
 ENTRY = {'narHash': 'sha256-'+'A'*43+'=', 'narSize': 12, 'references': []}
 
 
+
+class ParallelVerification(unittest.TestCase):
+    def test_parallel_map_keeps_order_and_handles_no_items(self):
+        self.assertEqual(c.parallel_map(lambda x: x * 2, list(range(50)), 8), [x * 2 for x in range(50)])
+        self.assertEqual(c.parallel_map(lambda x: x, [], 8), [])
+
+    def test_a_late_member_failure_is_raised_without_waiting_for_earlier_slow_members(self):
+        release, started = Event(), []
+        def member(x):
+            started.append(x)
+            if x == 0:
+                release.wait(10)  # a slow first member
+                return x
+            if x == 3:
+                raise ValueError('Incomplete cache publication')
+            return x
+        timer = __import__('threading').Timer(0.5, release.set)
+        timer.start()
+        t0 = __import__('time').monotonic()
+        with self.assertRaises(ValueError):
+            c.parallel_map(member, list(range(200)), 4)
+        self.assertLess(__import__('time').monotonic() - t0, 5)
+        self.assertLess(len(started), 200)
+        timer.cancel()
+
+    def test_verify_many_members_matches_the_sequential_proof(self):
+        paths = ['/nix/store/' + '0123456789abcdfghijklmnp'[i] * 32 + '-m' + str(i) for i in range(12)]
+        entries = {p: dict(ENTRY, references=[]) for p in paths}
+        adopted = {paths[2], paths[7]}
+        cached = {p: (dict(ENTRY, narHash='sha256-'+'C'*43+'=') if p in adopted else ENTRY) for p in paths}
+        def info(asked, env, origin):
+            return {asked[0]: cached[asked[0]]}
+        output = io.StringIO()
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'run', return_value='') as run, \
+                contextlib.redirect_stdout(output):
+            proof = c.verify(paths, entries, {})
+        self.assertEqual(proof, c.digest({'roots': sorted(paths), 'metadata': {p: cached[p] for p in paths}}))
+        self.assertEqual(run.call_count, len(paths))  # one full NAR read per member
+        self.assertTrue(all('--no-contents' not in call.args for call in run.call_args_list))
+        self.assertIn('Adopted 2 existing signed cache realisation', output.getvalue())
+
+    def test_one_failing_member_among_many_fails_the_proof(self):
+        paths = ['/nix/store/' + '0123456789abcdfghijklmnp'[i] * 32 + '-m' + str(i) for i in range(10)]
+        def info(asked, env, origin):
+            return {} if asked[0] == paths[6] else {asked[0]: ENTRY}
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'run', return_value=''):
+            with self.assertRaises(ValueError) as raised:
+                c.verify(paths, {p: ENTRY for p in paths}, {})
+        self.assertIn('Incomplete cache publication', str(raised.exception))
+
+    def test_concurrent_retries_restart_the_daemon_once(self):
+        restarts, healthy = [], [False]
+        def restart():
+            __import__('time').sleep(0.2)
+            restarts.append(1)
+            healthy[0] = True
+        with patch.dict(os.environ, {'NIX_REMOTE': 'daemon'}), patch.dict(os.environ, {}, clear=False), \
+                patch.object(c, 'daemon_healthy', side_effect=lambda: healthy[0]), \
+                patch.object(c, 'restart_daemon', side_effect=restart):
+            os.environ.pop('NIX_SHARED_DAEMON', None)
+            c.parallel_map(lambda _: c.ensure_daemon(), list(range(8)), 8)
+        self.assertEqual(len(restarts), 1)
+
+
 class Gates(unittest.TestCase):
     def test_metadata_mismatch_reports_fields_and_digests_without_paths(self):
         path = '/nix/store/' + 'a'*32 + '-fixture-secret'
