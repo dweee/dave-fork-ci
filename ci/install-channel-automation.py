@@ -118,7 +118,7 @@ if [ "$attempt" != 1 ]; then
 fi
 if [ "$count" -eq 1 ]; then
   gh run rerun --job "$(jq -r '.[0]' <<< "$unacquired")" --repo "$REPOSITORY"
-elif jq -e 'any(.[]; .conclusion == "cancelled")' <<< "$jobs" >/dev/null; then
+elif [ "$RUN_CONCLUSION" = cancelled ] && jq -e 'any(.[]; .conclusion == "cancelled")' <<< "$jobs" >/dev/null; then
   # GitHub only accepts one job ID per retry. Requeue the run once so every
   # cancelled sibling gets a runner, provided no completed work is replayed.
   if jq -e --argjson ids "$unacquired" 'any(.[]; .conclusion != "skipped" and (.id | IN($ids[]) | not))' <<< "$jobs" >/dev/null; then
@@ -161,7 +161,8 @@ def install_unacquired_retry(root, workflow_dir, write):
             'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
             'steps': [{'name': 'Rerun only runner-acquisition failures',
                        'env': {'GH_TOKEN': expr('github.token'), 'REPOSITORY': expr('github.repository'),
-                               'RUN_ID': expr('github.event.workflow_run.id')},
+                               'RUN_ID': expr('github.event.workflow_run.id'),
+                               'RUN_CONCLUSION': expr('github.event.workflow_run.conclusion')},
                        'run': UNACQUIRED_RETRY}]}}})
 
 

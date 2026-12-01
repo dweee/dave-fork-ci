@@ -41,7 +41,7 @@ class HostedRunnerRetries(unittest.TestCase):
         self.assertIn('github.event.workflow_run.run_attempt == 1', self.job['if'])
         self.assertIn('github.event.workflow_run.repository.full_name == github.repository', self.job['if'])
 
-    def retries(self, jobs, annotated, attempt=1, annotation_error=False):
+    def retries(self, jobs, annotated, attempt=1, annotation_error=False, conclusion='failure'):
         # Run the generated script with real jq. The gh stub serves first-attempt
         # job pages and per-job annotations, and records each requested mutation.
         fixture = '''
@@ -65,7 +65,7 @@ gh() {
 '''
         records = [dict(id=i, conclusion=conclusion, steps=steps)
                    for i, (conclusion, steps) in enumerate(jobs, 1)]
-        env = dict(os.environ, REPOSITORY='org/repo', RUN_ID='17', JOBS=json.dumps(records),
+        env = dict(os.environ, REPOSITORY='org/repo', RUN_ID='17', RUN_CONCLUSION=conclusion, JOBS=json.dumps(records),
                    ANNOTATED=json.dumps(annotated), ATTEMPT=str(attempt),
                    ANNOTATION_ERROR=str(int(annotation_error)))
         result = subprocess.run(['bash', '-c', fixture + self.job['steps'][0]['run']],
@@ -79,8 +79,13 @@ gh() {
                          ['request run rerun --job 2 --repo org/repo'])
         for jobs in ([cancelled, cancelled], [cancelled, failed], [cancelled, cancelled, ('skipped', [])]):
             with self.subTest(jobs=jobs):
-                self.assertEqual(self.retries(jobs, [1, 2]), ['request run rerun 17 --repo org/repo'])
+                self.assertEqual(self.retries(jobs, [1, 2], conclusion='cancelled'),
+                                 ['request run rerun 17 --repo org/repo'])
         self.assertEqual(self.retries([failed, failed], [1, 2]),
+                         ['request run rerun 17 --repo org/repo --failed'])
+        # Paneru run 46749349895 requeued both cancelled jobs using --failed
+        # and carried the completed plan into attempt two without executing it.
+        self.assertEqual(self.retries([('success', [{}]), cancelled, cancelled, ('skipped', [])], [2, 3]),
                          ['request run rerun 17 --repo org/repo --failed'])
         self.assertEqual(self.retries([cancelled], [1], attempt=2), [])
         for other in (cancelled, failed, ('cancelled', [{}]), ('failure', [{}]), ('timed_out', [])):
@@ -96,7 +101,7 @@ gh() {
     def test_multiple_cancellations_do_not_replay_a_publisher(self):
         for prior in ('success', 'neutral'):
             with self.subTest(prior=prior), self.assertRaises(subprocess.CalledProcessError) as error:
-                self.retries([(prior, [{}]), ('cancelled', []), ('cancelled', [])], [2, 3])
+                self.retries([(prior, [{}]), ('cancelled', []), ('cancelled', [])], [2, 3], conclusion='cancelled')
             self.assertIn('Review before retrying unacquired jobs [2,3]', error.exception.stdout)
             self.assertNotIn('request run rerun', error.exception.stdout)
 
