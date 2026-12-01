@@ -289,8 +289,8 @@ def install(args):
                 # socket directory (so no job can replace that socket), never
                 # the store or socket volumes, trusted socket or creds tmpfs.
                 result['container'] = {'image': image or SHARED_DAEMON_IMAGE, 'volumes': [
-                    'flakey-ci-nix-pr-v2-ro:/nix:ro',
-                    'flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket:ro']}
+                    'flakey-ci-nix-pr-v2-ro:/nix',
+                    'flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket']}
                 result['env']['NIX_REMOTE'] = 'daemon'
                 result['env']['NIX_SHARED_DAEMON'] = '1'
                 result['env']['NIX_CONFIG'] += 'extra-experimental-features = parallel-eval\neval-cores = 2\n'

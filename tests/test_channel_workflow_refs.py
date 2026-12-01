@@ -107,6 +107,25 @@ class ChannelWorkflowRefs(unittest.TestCase):
                     self.assertFalse(steps)
         self.assertGreater(changed, 0)
 
+    def test_no_volume_entry_has_a_mode_field(self):
+        # Forgejo Runner 13.x splits a volume at the FIRST colon and treats the rest
+        # as the destination, so `alias:/path:ro` mounts at the literal `/path:ro`.
+        # The aliases are already read-only; emit `source:destination` only.
+        image = installer.SHARED_DAEMON_IMAGE
+        route = {'attestorPublicKeys': ['ssh-ed25519 TEST'], 'clientCommit': 'a' * 40, 'providerCommit': 'b' * 40}
+        for systems, extra in ((('x86_64-linux', 'aarch64-linux'), {'forgejoSharedDaemon': True, 'forgejoDeterminateImage': image,
+                                 'forgejoDeterminateLabels': ['nix']}),
+                               (('aarch64-darwin', 'x86_64-darwin'), {'forgejoSharedDaemon': True, 'privateDarwin': route})):
+            with tempfile.TemporaryDirectory() as directory:
+                workflows = self.generated('forgejo', directory, systems, extra)
+            seen = 0
+            for workflow in workflows.values():
+                for job in workflow['jobs'].values():
+                    for volume in job.get('container', {}).get('volumes', []):
+                        seen += 1
+                        self.assertEqual(len(volume.split(':')), 2, volume)
+            self.assertGreater(seen, 0)
+
     def test_shared_daemon_opt_in_connects_every_icicle_job(self):
         image = installer.SHARED_DAEMON_IMAGE
         with tempfile.TemporaryDirectory() as directory:
@@ -122,8 +141,8 @@ class ChannelWorkflowRefs(unittest.TestCase):
                     changed += 1
                     self.assertEqual(job['container']['image'], image)
                     # Untrusted listener and read-only store alias; no creds tmpfs.
-                    self.assertEqual(job['container']['volumes'], ['flakey-ci-nix-pr-v2-ro:/nix:ro',
-                        'flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket:ro'])
+                    self.assertEqual(job['container']['volumes'], ['flakey-ci-nix-pr-v2-ro:/nix',
+                        'flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket'])
                     self.assertEqual(job['env']['NIX_REMOTE'], 'daemon')
                     self.assertEqual(job['env']['NIX_SHARED_DAEMON'], '1')
                     self.assertIn('eval-cores = 2', job['env']['NIX_CONFIG'])

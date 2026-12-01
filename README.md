@@ -176,7 +176,7 @@ the per-job isolated Determinate daemon for `forgejoDeterminateLabels`.
 `forgejoSharedDaemon: true` (Forgejo only) makes every generated Icicle `nix`,
 `nix-light` and `darwin-tools` job connect through `ci/connect-shared-daemon.sh`
 to the untrusted listener of Icicle's one shared store. Those jobs mount the
-read-only aliases `flakey-ci-nix-pr-v2-ro:/nix:ro` and
+read-only aliases `flakey-ci-nix-pr-v2-ro:/nix` (no `:ro` suffix: Forgejo Runner splits at the first colon and would mount at `/nix:ro`; the alias volume is already `bind,ro`) and
 `flakey-ci-nix-pr-socket-untrusted-ro` (so no job can replace the listener's
 socket), never the store or socket volumes, the trusted socket or the fleet's
 credential tmpfs; they start no private daemon or new store. As untrusted
