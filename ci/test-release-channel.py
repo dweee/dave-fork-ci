@@ -109,7 +109,7 @@ class Gates(unittest.TestCase):
         result = subprocess.CompletedProcess(['nix'], 1, stdout='', stderr=diagnostic)
         with patch.object(c.subprocess, 'run', return_value=result):
             with self.assertRaises(c.CommandFailure) as raised: c.run('nix', 'eval')
-        self.assertEqual(str(raised.exception), 'authorization (exit 1)')
+        self.assertEqual(str(raised.exception), 'authorization (exit 1) [nix eval]')
         self.assertNotIn('fixture-secret', str(raised.exception))
         self.assertNotIn('/nix/store', str(raised.exception))
 
@@ -138,7 +138,7 @@ class Gates(unittest.TestCase):
         with patch.object(c.subprocess, 'run', return_value=result), patch.object(c, 'TRANSPORT_RETRY_DELAYS', ()):
             with self.assertRaises(c.CommandFailure) as raised: c.run('nix', 'build')
         text = str(raised.exception)
-        self.assertTrue(text.startswith('transport (exit 1): error: unable to download'))
+        self.assertTrue(text.startswith('transport (exit 1) [nix build]: error: unable to download'))
         for leak in ['fixture-secret', '/nix/store', 'ghp_abc123', 'private']:
             self.assertNotIn(leak, text)
 
@@ -421,7 +421,7 @@ class RetentionDiagnostics(unittest.TestCase):
         output = io.StringIO()
         with patch.object(sys, 'argv', ['release-channel.py', 'retain', '--system', 'x86_64-linux']), \
              patch.object(c, 'policy', return_value={}), \
-             patch.object(c, 'release_refs', side_effect=c.CommandFailure('transport (exit 128)')), \
+             patch.object(c, 'release_ledger', side_effect=c.CommandFailure('transport (exit 128)')), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             self.assertEqual(c.main(), 1)
         self.assertIn('failed during read-release-ledgers: transport (exit 128)', output.getvalue())
@@ -450,6 +450,88 @@ class RetentionDiagnostics(unittest.TestCase):
                 self.assertIn('the previous channel is retained', output.getvalue())
                 self.assertNotIn('/nix/store', output.getvalue())
                 self.assertNotIn(sha, output.getvalue())
+
+
+class ExpiredRetainedReleases(unittest.TestCase):
+    """Niks3 collects unpinned closures; retention must tell that apart from a lost pin."""
+    RULES = {'forge': 'github', 'remote': 'https://example.invalid/r.git', 'repository': 'dweee/fixture',
+             'targets': {'x86_64-linux': [{'attribute': 'packages.x86_64-linux.x'}]}}
+    MANIFEST = '/nix/store/' + 'c'*32 + '-release-roots'
+    OLD, NEW = 'a'*40, 'b'*40
+
+    def retain(self, records, roles, audit):
+        def fake_run(*args, env=None):
+            if args[:2] == ('git', 'init'):
+                (Path(args[2]) / 'ci').mkdir(parents=True)
+                (Path(args[2]) / 'ci/channels.json').write_text(json.dumps(self.RULES))
+            return ''
+        output = io.StringIO()
+        with patch.object(c, 'policy', return_value=self.RULES), patch.object(c, 'release_ledger', return_value=(records, roles)), \
+                patch.object(c, 'run', side_effect=fake_run), patch.object(c, 'audit', side_effect=audit), \
+                patch.object(c, 'git_env', return_value={}), contextlib.redirect_stdout(output):
+            try:
+                c.retain('x86_64-linux')
+            finally:
+                self.output = output.getvalue()
+
+    def test_root_missing_from_the_cache_is_a_precise_cache_miss_not_a_local_store_error(self):
+        not_valid = c.CommandFailure('missing-input-or-output (exit 1): error: path \'<store-path> is not valid', 'missing-input-or-output')
+        with patch.object(c, 'info', side_effect=not_valid) as info, patch.object(c, 'run') as run:
+            with self.assertRaises(c.CacheMissing) as raised: c.remote_closure([A], {})
+        self.assertEqual(raised.exception.category, 'cache-missing-output')
+        self.assertIn('release root is not in the cache', str(raised.exception))
+        self.assertEqual({call.args[2] for call in info.call_args_list}, {c.CACHE})  # never asked a local store
+        run.assert_not_called()
+
+    def test_transport_failures_on_a_root_still_fail_as_before(self):
+        with patch.object(c, 'info', side_effect=c.CommandFailure('transport (exit 1)', 'transport')):
+            with self.assertRaises(c.CommandFailure) as raised: c.remote_closure([A], {})
+        self.assertNotIsInstance(raised.exception, c.CacheMissing)
+
+    def test_expired_unpinned_release_warns_and_the_remaining_releases_are_still_verified(self):
+        records = {self.OLD: {'proofs': {}}, self.NEW: {'retention': {'x86_64-linux': self.MANIFEST}}}
+        roles = {'stable': self.OLD, 'tested': self.NEW}
+        audited = []
+        def audit(rules, sha, system, record, env, flake=None):
+            audited.append(sha)
+            if sha == self.OLD: raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
+        self.retain(records, roles, audit)
+        self.assertEqual(audited, [self.OLD, self.NEW])
+        self.assertIn('::warning::Unpinned stable release ' + self.OLD[:12], self.output)
+        self.assertIn('1 of 2', self.output)
+        self.assertIn('1 unpinned pre-manifest release(s) had already expired', self.output)
+
+    def test_missing_pinned_release_fails_and_names_the_role(self):
+        records = {self.NEW: {'retention': {'x86_64-linux': self.MANIFEST}}}
+        def audit(*args, **kwargs): raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
+        with self.assertRaises(c.CacheMissing) as raised:
+            self.retain(records, {'tested': self.NEW, 'tested-recent-1': self.NEW}, audit)
+        self.assertIn('pinned tested, tested-recent-1 release ' + self.NEW[:12], str(raised.exception))
+
+    def test_other_audit_failures_are_never_downgraded(self):
+        def audit(*args, **kwargs): raise ValueError('Cached closure differs from the original build proof')
+        with self.assertRaises(ValueError):
+            self.retain({self.OLD: {'proofs': {}}}, {'stable': self.OLD}, audit)
+
+
+class CommandLabels(unittest.TestCase):
+    def test_label_is_program_and_subcommand_without_arguments(self):
+        self.assertEqual(c.command_label(('git', '-C', '/tmp/x', 'fetch', 'https://u:secret@h/r.git', 'abc')), 'git fetch')
+        self.assertEqual(c.command_label(('git', '--git-dir', '/tmp/l.git', '-c', 'a=b', 'for-each-ref')), 'git for-each-ref')
+        self.assertEqual(c.command_label(('nix', 'path-info', '--json', 'x')), 'nix path-info')
+        self.assertEqual(c.command_label(('/usr/bin/python3',)), 'python3')
+
+    def test_git_exit_128_reports_the_command_and_fatal_line_without_credentials(self):
+        stderr = ("Cloning\nfatal: unable to access 'https://x-access-token:ghs_secret123@github.com/o/r.git/': "
+                  "The requested URL returned error: 403\n")
+        result = subprocess.CompletedProcess(['git'], 128, stdout='', stderr=stderr)
+        with patch.object(c.subprocess, 'run', return_value=result):
+            with self.assertRaises(c.CommandFailure) as raised:
+                c.run('git', '-c', 'credential.helper=', 'ls-remote', 'https://x-access-token:ghs_secret123@github.com/o/r.git')
+        text = str(raised.exception)
+        self.assertIn('(exit 128) [git ls-remote]: fatal: unable to access', text)
+        self.assertNotIn('ghs_secret123', text)
+        self.assertNotIn('x-access-token:', text.replace('x-access-token:***', ''))
 
 
 class PublishedMetadataGate(unittest.TestCase):

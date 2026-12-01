@@ -115,6 +115,35 @@ class CommandFailure(RuntimeError):
         self.category = category
 
 
+class CacheMissing(CommandFailure, ValueError):
+    """The cache serves no metadata for a required path (never fetched locally)."""
+
+    def __init__(self, message):
+        super().__init__(message, 'cache-missing-output')
+
+
+GIT_VALUE_OPTIONS = {'-c', '-C', '--git-dir', '--work-tree'}
+
+
+def command_label(args):
+    """`git fetch` or `nix path-info`: program and subcommand only, never arguments."""
+    words = [str(a) for a in args]
+    if not words:
+        return ''
+    program = Path(words[0]).name
+    rest, skip = [], False
+    for word in words[1:]:
+        if skip:
+            skip = False
+        elif program == 'git' and word in GIT_VALUE_OPTIONS:
+            skip = True
+        elif not word.startswith('-'):
+            rest.append(word)
+            break
+    label = ' '.join([program] + rest)
+    return label if re.fullmatch(r'[A-Za-z0-9_.+-]+( [a-z][a-z0-9-]*)?', label) else program[:40]
+
+
 def failure_category(diagnostic):
     patterns = [
         ('source-hash-mismatch', r'hash mismatch in fixed-output derivation'),
@@ -136,10 +165,11 @@ def failure_category(diagnostic):
 
 def safe_detail(diagnostic):
     # Last few Nix error lines, with credentials, URL userinfo and long output removed.
-    lines = [l.strip() for l in diagnostic.splitlines() if l.strip().startswith('error:')][-3:]
+    lines = [l.strip() for l in diagnostic.splitlines() if l.strip().startswith(('error:', 'fatal:'))][-3:]
     text = ' | '.join(lines)
     text = re.sub(r'/nix/store/[0-9a-z]{32}-\S*', '<store-path>', text)
     text = re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
+    text = re.sub(r'(\bx-access-token:)\S+', r'\1***', text)
     text = re.sub(r'\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+', '***', text)
     return text[:300]
 
@@ -237,7 +267,10 @@ def run(*args, env=None, deadline=None):
                 category = 'transport'
             message = category + ' (exit ' + str(result.returncode) + ')'
             detail = safe_detail(diagnostic)
-            raise CommandFailure(message + (': ' + detail if detail else ''), category)
+            # Say which program failed: a bare exit status (git exits 128 for every
+            # fatal error) is otherwise undiagnosable.
+            label = command_label(args)
+            raise CommandFailure(message + (' [' + label + ']' if label else '') + (': ' + detail if detail else ''), category)
         return result.stdout.strip()
     return with_transport_retries(args, attempt) if deadline is None else attempt()
 
@@ -606,6 +639,14 @@ def remote_closure(roots, env):
             for origin in ([CACHE] if path in roots else [CACHE, UPSTREAM]):
                 try:
                     entry = info([path], reader, origin).get(path)
+                except CommandFailure as error:
+                    # `path is not valid` on a binary cache means it serves no
+                    # narinfo for the path (collected or never pushed).
+                    if error.category == 'missing-input-or-output':
+                        continue
+                    if path in roots or origin == UPSTREAM:
+                        raise
+                    continue
                 except RuntimeError:
                     if path in roots or origin == UPSTREAM:
                         raise
@@ -615,7 +656,8 @@ def remote_closure(roots, env):
                     pending.extend(expected[path]['references'])
                     break
             if path not in expected:
-                raise ValueError('Required cache output is missing; source builds are disabled')
+                raise CacheMissing('cache-missing-output: a ' + ('release root' if path in roots else 'closure member')
+                                   + ' is not in the cache; source builds are disabled')
     return expected
 
 
@@ -886,9 +928,10 @@ def retain(system):
     phase('inspect-retention-policy')
     rules = policy()
     phase('read-release-ledgers')
-    records = release_refs(rules)
+    records, roles = release_ledger(rules)
     env = {k:v for k,v in os.environ.items() if k not in {'CHANNEL_TOKEN','SOURCE_TOKEN','GITHUB_TOKEN','GH_TOKEN'}}
-    for sha, record in records.items():
+    expired = []
+    for sha, record in sorted(records.items()):
         # Read-only source credential is confined to Git fetch. Historical
         # helper programs are never executed; Nix only evaluates their flake.
         with tempfile.TemporaryDirectory(prefix='retained-source-') as directory:
@@ -908,9 +951,23 @@ def retain(system):
                 run('git', '-C', tree, 'submodule', 'update', '--init', '--recursive', env=reader)
                 flake += '&submodules=1'
             if system in historical['targets']:
-                audit(historical, sha, system, record, env, flake=flake)
+                try:
+                    audit(historical, sha, system, record, env, flake=flake)
+                except CacheMissing as error:
+                    names = ', '.join(sorted(role for role, role_sha in roles.items() if role_sha == sha))
+                    if (record.get('retention') or {}).get(system):
+                        # Pinned in Niks3: it must still be there, so this is a real loss.
+                        raise CacheMissing(str(error) + ' (pinned ' + names + ' release ' + sha[:12] + ')') from None
+                    # Recorded before retention manifests existed, so nothing pins it
+                    # and Niks3 collects it after its push-age window. The cache is the
+                    # only source (builds are disabled), so it cannot be recovered here.
+                    expired.append(sha)
+                    print('::warning::Unpinned ' + names + ' release ' + sha[:12] + ' for ' + system
+                          + ' is no longer in the cache: ' + str(error), flush=True)
     phase('complete-retention')
-    print('Cache retention verified for ' + str(len(records)) + ' advertised/recent source revisions')
+    print('Cache retention verified for ' + str(len(records) - len(expired)) + ' of ' + str(len(records))
+          + ' advertised/recent source revisions'
+          + ('; ' + str(len(expired)) + ' unpinned pre-manifest release(s) had already expired' if expired else ''))
 
 
 def source():
