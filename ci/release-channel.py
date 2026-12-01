@@ -176,14 +176,16 @@ def redact(text):
     text = re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
     text = re.sub(r'(\bx-access-token:)\S+', r'\1***', text)
     text = re.sub(r'\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+', '***', text)
+    # Authorization headers first: the generic rules below would otherwise strip
+    # the scheme word and leave the opaque token behind.
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|private-token)(["\']?\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?' + SECRET_VALUE,
+                  r'\1\2***', text)
     # key=value, also with a quoted key and in URL query parameters.
     text = re.sub(r'(?i)(["\']?)\b([a-z0-9_.-]*(?:' + BROAD_WORDS + r')[a-z0-9_.-]*)\1(\s*=\s*)' + SECRET_VALUE,
                   r'\1\2\1\3***', text)
     # key: value (JSON, YAML) for unambiguous credential names only.
     text = re.sub(r'(?i)(["\']?)\b([a-z0-9_.-]*(?:' + SECRET_WORDS + r')[a-z0-9_.-]*)\1(\s*:\s*)' + SECRET_VALUE,
                   r'\1\2\1\3***', text)
-    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|private-token)(["\']?\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?' + SECRET_VALUE,
-                  r'\1\2***', text)
     text = re.sub(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', r'\1 ***', text)
     text = re.sub(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*', '***', text)
     return text
@@ -464,6 +466,7 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
             """Select one member's origin and read and verify its NAR; returns (origin, metadata, adopted)."""
             candidates = ([archived_cache] if path in archived_paths else
                           [CACHE] if path in roots else [CACHE, UPSTREAM])
+            confirmed_miss = False
             for origin in candidates:
                 selected_reader = reader
                 if origin == archived_cache:
@@ -479,6 +482,7 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                     if error.category != 'missing-input-or-output':
                         raise
                     confirm_cache_miss(origin, path, selected_reader, 'release root' if path in roots else 'closure member')
+                    confirmed_miss = True
                     continue
                 if remote.get(path) is None:
                     continue
@@ -501,6 +505,11 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                 # local-store fallback, source build or metadata-only success.
                 run('nix', 'store', 'verify', '--store', origin, '--sigs-needed', '1', path, env=selected_reader)
                 return origin, (actual if took else entry), took
+            if confirmed_miss:
+                # Same type as discovery, so retention applies one rule to a
+                # root that vanished between the two passes.
+                raise CacheMissing('cache-missing-output: incomplete cache publication; a '
+                                   + ('release root' if path in roots else 'closure member') + ' is not in the cache')
             raise ValueError('Incomplete cache publication')
 
         # Every member gets exactly the same checks as before; only independent

@@ -735,6 +735,47 @@ class NetrcHostMatching(unittest.TestCase):
         self.assertEqual(seen, [None])
 
 
+class VerificationMissAndAuthorization(unittest.TestCase):
+    def test_a_root_confirmed_missing_during_verification_is_cache_missing(self):
+        def info(paths, env, origin):
+            raise c.CommandFailure('missing-input-or-output (exit 1)', 'missing-input-or-output')
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'narinfo_status', return_value=404):
+            with self.assertRaises(c.CacheMissing) as raised: c.verify([A], {A: ENTRY}, {})
+        self.assertEqual(raised.exception.category, 'cache-missing-output')
+
+    def test_unconfirmed_or_empty_answers_stay_plain_validation_errors(self):
+        with patch.object(c, 'info', return_value={}):
+            with self.assertRaises(ValueError) as raised: c.verify([A], {A: ENTRY}, {})
+        self.assertNotIsInstance(raised.exception, c.CacheMissing)
+
+    def test_retain_audits_later_releases_after_an_expired_extra_vanishes_during_verification(self):
+        t = ExpiredRetainedReleases
+        records = {t.OLD: {'proofs': {}}, t.NEW: {'proofs': {}}}
+        audited = []
+        def audit(rules, sha, *args, **kwargs):
+            audited.append(sha)
+            if sha == t.OLD:
+                with patch.object(c, 'info', side_effect=c.CommandFailure('x (exit 1)', 'missing-input-or-output')), \
+                        patch.object(c, 'narinfo_status', return_value=404):
+                    c.verify([A], {A: ENTRY}, {})
+        probe = t('test_other_audit_failures_are_never_downgraded')
+        probe.retain(records, {'stable-recent-1': t.OLD, 'stable': t.NEW}, audit)
+        self.assertEqual(audited, [t.OLD, t.NEW])
+        self.assertIn('::warning::Unpinned stable-recent-1', probe.output)
+
+    def test_authorization_headers_are_fully_redacted_with_either_separator(self):
+        token = 'opaqueTOKEN123'
+        cases = ['Authorization=Bearer ' + token, 'Authorization: Bearer ' + token, 'Proxy-Authorization=Basic ' + token,
+                 'authorization: token ' + token, 'Authorization=' + token, 'Authorization="Bearer ' + token + '"',
+                 "Authorization: 'Basic " + token + "'", '"Authorization": "Bearer ' + token + '"',
+                 'Proxy-Authorization: "Bearer ' + token + '"', 'Authorization=Bearer ' + token + ' next=ok']
+        for case in cases:
+            with self.subTest(case=case):
+                out = c.safe_detail('error: ' + case)
+                self.assertNotIn(token, out)
+        self.assertIn('next=ok', c.safe_detail('error: Authorization=Bearer ' + token + ' next=ok'))
+
+
 class CommandLabels(unittest.TestCase):
     def test_label_is_program_and_subcommand_without_arguments(self):
         self.assertEqual(c.command_label(('git', '-C', '/tmp/x', 'fetch', 'https://u:secret@h/r.git', 'abc')), 'git fetch')
