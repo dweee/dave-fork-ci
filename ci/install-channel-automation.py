@@ -100,7 +100,8 @@ jobs=$(gh api --paginate "$run/attempts/1/jobs?per_page=100" --jq '.jobs[]' | jq
 # GitHub reports a job that never got a hosted runner as cancelled (or failed) with no steps.
 unacquired='[]'
 for id in $(jq -r '.[] | select((.conclusion == "failure" or .conclusion == "cancelled") and (.steps | length) == 0) | .id' <<< "$jobs"); do
-  if gh api "repos/$REPOSITORY/check-runs/$id/annotations" --jq '.[].message' | grep -q 'was not acquired by Runner'; then
+  messages=$(gh api --paginate "repos/$REPOSITORY/check-runs/$id/annotations" --jq '.[].message')
+  if grep -Fq 'was not acquired by Runner' <<< "$messages"; then
     unacquired=$(jq -c --argjson id "$id" '. + [$id]' <<< "$unacquired")
   fi
 done
@@ -117,6 +118,14 @@ if [ "$attempt" != 1 ]; then
 fi
 if [ "$count" -eq 1 ]; then
   gh run rerun --job "$(jq -r '.[0]' <<< "$unacquired")" --repo "$REPOSITORY"
+elif jq -e 'any(.[]; .conclusion == "cancelled")' <<< "$jobs" >/dev/null; then
+  # GitHub only accepts one job ID per retry. Requeue the run once so every
+  # cancelled sibling gets a runner, provided no completed work is replayed.
+  if jq -e --argjson ids "$unacquired" 'any(.[]; .conclusion != "skipped" and (.id | IN($ids[]) | not))' <<< "$jobs" >/dev/null; then
+    echo "::error::Run $RUN_ID has completed work. Review before retrying unacquired jobs $unacquired."
+    exit 1
+  fi
+  gh run rerun "$RUN_ID" --repo "$REPOSITORY"
 else
   gh run rerun "$RUN_ID" --repo "$REPOSITORY" --failed
 fi
@@ -144,7 +153,7 @@ def install_unacquired_retry(root, workflow_dir, write):
     write('retry-unacquired-runners.yml', {
         'name': 'Retry unacquired runners',
         'on': {'workflow_run': {'workflows': sorted(set(names)), 'types': ['completed']}},
-        'permissions': {'actions': 'write'},
+        'permissions': {'actions': 'write', 'checks': 'read'},
         'jobs': {'retry': {
             'if': expr("(github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && "
                        "github.event.workflow_run.run_attempt == 1 && "
