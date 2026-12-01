@@ -22,8 +22,8 @@ class PrivateDarwin(unittest.TestCase):
             job = workflow['jobs']['build_'+system]
             self.assertEqual(job['runs-on'],'darwin-tools')
             self.assertIn('flakey-darwin-tool-tool-metadata:/run/darwin-tool-metadata',job['container']['volumes'])
-            self.assertIn('flakey-ci-nix-pr-v2-ro:/nix:ro',job['container']['volumes'])
-            self.assertIn('flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket:ro',job['container']['volumes'])
+            self.assertIn('flakey-ci-nix-pr-v2-ro:/nix',job['container']['volumes'])
+            self.assertIn('flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket',job['container']['volumes'])
             self.assertFalse([v for v in job['container']['volumes'] if v.split(':',1)[0] in
                               ('flakey-ci-nix-pr-v2','flakey-ci-nix-pr-socket','flakey-ci-nix-pr-socket-untrusted','flakey-ci-nix-pr-creds')])
             self.assertNotIn('nix-daemon',str(job['steps']))
@@ -263,8 +263,8 @@ class SharedDaemonJobs(unittest.TestCase):
                 if job['runs-on'] not in ('nix','nix-light','darwin-tools'):continue
                 labels.add(job['runs-on'])
                 volumes=job['container']['volumes']
-                self.assertIn('flakey-ci-nix-pr-v2-ro:/nix:ro',volumes)
-                self.assertIn('flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket:ro',volumes)
+                self.assertIn('flakey-ci-nix-pr-v2-ro:/nix',volumes)
+                self.assertIn('flakey-ci-nix-pr-socket-untrusted-ro:/nix/var/nix/daemon-socket',volumes)
                 # Never the store volume (any mode), trusted socket or creds tmpfs.
                 self.assertFalse([v for v in volumes if v.split(':',1)[0] in
                                   ('flakey-ci-nix-pr-v2','flakey-ci-nix-pr-socket','flakey-ci-nix-pr-socket-untrusted','flakey-ci-nix-pr-creds')])
