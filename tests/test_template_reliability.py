@@ -23,6 +23,89 @@ installer = load('channel_installer', 'ci/install-channel-automation.py')
 channel = load('channel', 'ci/release-channel.py')
 
 
+class HostedRunnerRetries(unittest.TestCase):
+    def setUp(self):
+        workflows = {}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'rust-checks.yml').write_text('name: Rust checks\n')
+            installer.install_unacquired_retry(root, root, workflows.__setitem__)
+        self.workflow = workflows['retry-unacquired-runners.yml']
+        self.job = self.workflow['jobs']['retry']
+
+    def test_first_attempt_failures_and_cancellations_are_eligible(self):
+        self.assertEqual(self.workflow['permissions'], {'actions': 'write', 'checks': 'read'})
+        self.assertIn('Rust checks', self.workflow['on']['workflow_run']['workflows'])
+        self.assertIn("github.event.workflow_run.conclusion == 'cancelled'", self.job['if'])
+        self.assertIn("github.event.workflow_run.conclusion == 'failure'", self.job['if'])
+        self.assertIn('github.event.workflow_run.run_attempt == 1', self.job['if'])
+        self.assertIn('github.event.workflow_run.repository.full_name == github.repository', self.job['if'])
+
+    def retries(self, jobs, annotated, attempt=1, annotation_error=False, conclusion='failure'):
+        # Run the generated script with real jq. The gh stub serves first-attempt
+        # job pages and per-job annotations, and records each requested mutation.
+        fixture = '''
+gh() {
+  if [[ "$1 $2" == "run rerun" ]]; then echo "request $*"; return; fi
+  [[ "$1" == api ]] || return 1
+  shift
+  if [[ "$1" == --paginate ]]; then shift; fi
+  case "$1" in
+    "repos/org/repo/actions/runs/17/attempts/1/jobs?per_page=100") jq -c '.[]' <<< "$JOBS" ;;
+    repos/org/repo/check-runs/*/annotations)
+      if [[ "$ANNOTATION_ERROR" == 1 ]]; then return 22; fi
+      id=${1#repos/org/repo/check-runs/}
+      if jq -e --argjson id "${id%/annotations}" 'index($id) != null' <<< "$ANNOTATED" >/dev/null; then
+        echo "The job was not acquired by Runner of type hosted even after multiple attempts"
+      fi ;;
+    repos/org/repo/actions/runs/17) echo "$ATTEMPT" ;;
+    *) echo "unexpected gh call $*" >&2; return 1 ;;
+  esac
+}
+'''
+        records = [dict(id=i, conclusion=conclusion, steps=steps)
+                   for i, (conclusion, steps) in enumerate(jobs, 1)]
+        env = dict(os.environ, REPOSITORY='org/repo', RUN_ID='17', RUN_CONCLUSION=conclusion, JOBS=json.dumps(records),
+                   ANNOTATED=json.dumps(annotated), ATTEMPT=str(attempt),
+                   ANNOTATION_ERROR=str(int(annotation_error)))
+        result = subprocess.run(['bash', '-c', fixture + self.job['steps'][0]['run']],
+                                env=env, capture_output=True, text=True, check=True)
+        return [line for line in result.stdout.splitlines() if line.startswith('request ')]
+
+    def test_only_retry_confirmed_acquisition_failures(self):
+        cancelled = ('cancelled', [])
+        failed = ('failure', [])
+        self.assertEqual(self.retries([('success', [{}]), cancelled, ('skipped', [])], [2]),
+                         ['request run rerun --job 2 --repo org/repo'])
+        for jobs in ([cancelled, cancelled], [cancelled, failed], [cancelled, cancelled, ('skipped', [])]):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(self.retries(jobs, [1, 2], conclusion='cancelled'),
+                                 ['request run rerun 17 --repo org/repo'])
+        self.assertEqual(self.retries([failed, failed], [1, 2]),
+                         ['request run rerun 17 --repo org/repo --failed'])
+        # Paneru run 46749349895 requeued both cancelled jobs using --failed
+        # and carried the completed plan into attempt two without executing it.
+        self.assertEqual(self.retries([('success', [{}]), cancelled, cancelled, ('skipped', [])], [2, 3]),
+                         ['request run rerun 17 --repo org/repo --failed'])
+        self.assertEqual(self.retries([cancelled], [1], attempt=2), [])
+        for other in (cancelled, failed, ('cancelled', [{}]), ('failure', [{}]), ('timed_out', [])):
+            with self.subTest(other=other):
+                self.assertEqual(self.retries([cancelled, other], [1]), [])
+        self.assertEqual(self.retries([('failure', [{}])], [1]), [])
+
+    def test_annotation_api_error_fails_the_retry_workflow(self):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.retries([('cancelled', [])], [], annotation_error=True)
+        self.assertEqual(error.exception.returncode, 22)
+
+    def test_multiple_cancellations_do_not_replay_a_publisher(self):
+        for prior in ('success', 'neutral'):
+            with self.subTest(prior=prior), self.assertRaises(subprocess.CalledProcessError) as error:
+                self.retries([(prior, [{}]), ('cancelled', []), ('cancelled', [])], [2, 3], conclusion='cancelled')
+            self.assertIn('Review before retrying unacquired jobs [2,3]', error.exception.stdout)
+            self.assertNotIn('request run rerun', error.exception.stdout)
+
+
 class Categories(unittest.TestCase):
     def test_transport_and_daemon_errors_are_retryable(self):
         for text in ["error: opening a connection to remote store 'daemon' previously failed",
