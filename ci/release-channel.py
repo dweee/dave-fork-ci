@@ -474,18 +474,12 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                     # Only its exact historical NARs may use the original signer.
                     selected_reader = dict(reader, NIX_CONFIG=reader['NIX_CONFIG'] +
                                            '\ntrusted-public-keys = ' + KEY + ' ' + UPSTREAM_KEY + ' ' + LEGACY_KEY + '\n')
-                try:
-                    remote = info([path], selected_reader, origin)
-                except CommandFailure as error:
-                    # Same rule as discovery: only a confirmed miss may fall
-                    # through to the next origin; every other error is final.
-                    if error.category != 'missing-input-or-output':
-                        raise
-                    confirm_cache_miss(origin, path, selected_reader, 'release root' if path in roots else 'closure member')
+                role = 'release root' if path in roots else 'closure member'
+                entry_now = lookup_entry(path, origin, selected_reader, role)
+                if entry_now is None:
                     confirmed_miss = True
                     continue
-                if remote.get(path) is None:
-                    continue
+                remote = {path: entry_now}
                 actual = metadata(remote[path])
                 took = False
                 if actual != entry:
@@ -508,7 +502,7 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
             if confirmed_miss:
                 # Same type as discovery, so retention applies one rule to a
                 # root that vanished between the two passes.
-                raise CacheMissing('cache-missing-output: incomplete cache publication; a '
+                raise CacheMissing('cache-missing-output: Incomplete cache publication; a '
                                    + ('release root' if path in roots else 'closure member') + ' is not in the cache')
             raise ValueError('Incomplete cache publication')
 
@@ -526,7 +520,11 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
 
         def recheck(item):
             path, origin = item
-            actual = metadata(info([path], reader, origin).get(path))
+            fresh = lookup_entry(path, origin, reader, 'release root' if path in roots else 'closure member')
+            if fresh is None:
+                raise CacheMissing('cache-missing-output: a ' + ('release root' if path in roots else 'closure member')
+                                   + ' disappeared from the cache during verification')
+            actual = metadata(fresh)
             if actual != expected[path]:
                 report_metadata_difference(path, roots, origin, expected[path], actual, recheck=True)
                 raise ValueError('Publication changed during verification')
@@ -707,6 +705,24 @@ def confirm_cache_miss(origin, path, env, role):
                          + str(status), 'cache-metadata-mismatch')
 
 
+def lookup_entry(path, origin, reader, role):
+    """Narinfo metadata for path at origin, or None for a *confirmed* miss.
+
+    Every route to "missing" goes through here: nix's thrown "not valid", a null
+    entry in the JSON (Determinate Nix 3.24.1 reports a forbidden narinfo that
+    way) and an absent key. Each must be confirmed by an explicit HTTP 404.
+    """
+    try:
+        entry = info([path], reader, origin).get(path)
+    except CommandFailure as error:
+        if error.category != 'missing-input-or-output':
+            raise
+        entry = None
+    if entry is None:
+        confirm_cache_miss(origin, path, reader, role)
+    return entry
+
+
 def remote_closure(roots, env):
     """Discover signed remote metadata without realising or building outputs."""
     expected = {}
@@ -720,16 +736,7 @@ def remote_closure(roots, env):
             if not STORE.fullmatch(path):
                 raise ValueError('Invalid remote reference')
             for origin in ([CACHE] if path in roots else [CACHE, UPSTREAM]):
-                try:
-                    entry = info([path], reader, origin).get(path)
-                except CommandFailure as error:
-                    # `path is not valid` is only a candidate miss: the pinned Nix
-                    # client also reports HTTP 403 that way. Timeouts, 5xx and
-                    # every other error are never discarded.
-                    if error.category != 'missing-input-or-output':
-                        raise
-                    confirm_cache_miss(origin, path, reader, 'release root' if path in roots else 'closure member')
-                    continue
+                entry = lookup_entry(path, origin, reader, 'release root' if path in roots else 'closure member')
                 if entry is not None:
                     expected[path] = metadata(entry)
                     pending.extend(expected[path]['references'])

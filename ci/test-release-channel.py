@@ -18,6 +18,10 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('channel', Path(__file__).with_name('release-channel.py'))
 c = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(c)
+# No test may reach the network: a confirmed miss is the default answer; tests
+# that care patch narinfo_status themselves.
+REAL_NARINFO_STATUS = c.narinfo_status
+c.narinfo_status = lambda origin, path, env: 404
 A = '/nix/store/' + 'a'*32 + '-root'
 B = '/nix/store/' + 'b'*32 + '-dependency'
 ENTRY = {'narHash': 'sha256-'+'A'*43+'=', 'narSize': 12, 'references': []}
@@ -546,12 +550,12 @@ class ExpiredRetainedReleases(unittest.TestCase):
                 env = {'NIKS3_NETRC_FILE': str(netrc)}
                 for letter, code in [('a', 404), ('b', 403), ('c', 302), ('d', 200)]:
                     with self.subTest(code=code):
-                        self.assertEqual(c.narinfo_status(origin, '/nix/store/' + letter*32 + '-x', env), code)
+                        self.assertEqual(REAL_NARINFO_STATUS(origin, '/nix/store/' + letter*32 + '-x', env), code)
                 self.assertEqual(seen['auth'], 'Basic ' + base64.b64encode(b'user:fixture-pass').decode())
         finally:
             server.shutdown()
         with self.assertRaises(c.CommandFailure) as raised:
-            c.narinfo_status('http://127.0.0.1:1', '/nix/store/' + 'a'*32 + '-x', {})
+            REAL_NARINFO_STATUS('http://127.0.0.1:1', '/nix/store/' + 'a'*32 + '-x', {})
         self.assertEqual(raised.exception.category, 'transport')
 
     def test_expired_unpinned_release_warns_and_the_remaining_releases_are_still_verified(self):
@@ -727,7 +731,7 @@ class NetrcHostMatching(unittest.TestCase):
                 netrc = Path(directory)/'netrc'
                 netrc.write_text('machine other.example login a password b\ndefault login d password fallback\n')
                 netrc.chmod(0o600)
-                status = c.narinfo_status('http://127.0.0.1:' + str(server.server_port), '/nix/store/' + 'a'*32 + '-x',
+                status = REAL_NARINFO_STATUS('http://127.0.0.1:' + str(server.server_port), '/nix/store/' + 'a'*32 + '-x',
                                           {'NIKS3_NETRC_FILE': str(netrc)})
         finally:
             server.shutdown(); server.server_close()
@@ -743,9 +747,9 @@ class VerificationMissAndAuthorization(unittest.TestCase):
             with self.assertRaises(c.CacheMissing) as raised: c.verify([A], {A: ENTRY}, {})
         self.assertEqual(raised.exception.category, 'cache-missing-output')
 
-    def test_unconfirmed_or_empty_answers_stay_plain_validation_errors(self):
-        with patch.object(c, 'info', return_value={}):
-            with self.assertRaises(ValueError) as raised: c.verify([A], {A: ENTRY}, {})
+    def test_an_unconfirmed_empty_answer_is_not_cache_missing(self):
+        with patch.object(c, 'info', return_value={}), patch.object(c, 'narinfo_status', return_value=200):
+            with self.assertRaises(c.CommandFailure) as raised: c.verify([A], {A: ENTRY}, {})
         self.assertNotIsInstance(raised.exception, c.CacheMissing)
 
     def test_retain_audits_later_releases_after_an_expired_extra_vanishes_during_verification(self):
@@ -774,6 +778,60 @@ class VerificationMissAndAuthorization(unittest.TestCase):
                 out = c.safe_detail('error: ' + case)
                 self.assertNotIn(token, out)
         self.assertIn('next=ok', c.safe_detail('error: Authorization=Bearer ' + token + ' next=ok'))
+
+
+class EveryMissPathIsConfirmed(unittest.TestCase):
+    NULL = {A: None}
+
+    def test_null_metadata_with_403_is_a_hard_error_in_discovery(self):
+        for info_result in [self.NULL, {}]:
+            with self.subTest(result=info_result), patch.object(c, 'info', return_value=info_result), \
+                    patch.object(c, 'narinfo_status', return_value=403) as status:
+                with self.assertRaises(c.CommandFailure) as raised: c.remote_closure([A], {})
+                self.assertNotIsInstance(raised.exception, c.CacheMissing)
+                self.assertEqual(raised.exception.category, 'authorization')
+                self.assertEqual(status.call_count, 1)
+
+    def test_null_metadata_with_404_is_cache_missing_in_discovery(self):
+        with patch.object(c, 'info', return_value=self.NULL), patch.object(c, 'narinfo_status', return_value=404) as status:
+            with self.assertRaises(c.CacheMissing): c.remote_closure([A], {})
+        self.assertEqual(status.call_count, 1)
+
+    def test_null_metadata_at_the_initial_verification_lookup(self):
+        with patch.object(c, 'info', return_value=self.NULL), patch.object(c, 'narinfo_status', return_value=404):
+            with self.assertRaises(c.CacheMissing): c.verify([A], {A: ENTRY}, {})
+        for status, category in [(403, 'authorization'), (503, 'transport')]:
+            with self.subTest(status=status), patch.object(c, 'info', return_value=self.NULL), \
+                    patch.object(c, 'narinfo_status', return_value=status):
+                with self.assertRaises(c.CommandFailure) as raised: c.verify([A], {A: ENTRY}, {})
+                self.assertEqual(raised.exception.category, category)
+
+    def test_a_release_vanishing_in_the_final_recheck(self):
+        answers = iter([{A: ENTRY}, self.NULL])
+        with patch.object(c, 'info', side_effect=lambda *a, **k: next(answers)), patch.object(c, 'run', return_value=''), \
+                patch.object(c, 'narinfo_status', return_value=404):
+            with self.assertRaises(c.CacheMissing) as raised: c.verify([A], {A: ENTRY}, {})
+        self.assertIn('during verification', str(raised.exception))
+        for status in (403, 500):
+            answers = iter([{A: ENTRY}, self.NULL])
+            with self.subTest(status=status), patch.object(c, 'info', side_effect=lambda *a, **k: next(answers)), \
+                    patch.object(c, 'run', return_value=''), patch.object(c, 'narinfo_status', return_value=status):
+                with self.assertRaises(c.CommandFailure) as raised: c.verify([A], {A: ENTRY}, {})
+                self.assertNotIsInstance(raised.exception, c.CacheMissing)
+
+    def test_unpinned_extra_warns_on_a_confirmed_null_but_not_on_a_forbidden_one(self):
+        t = ExpiredRetainedReleases
+        def audit(rules, sha, system, record, env, flake=None):
+            c.remote_closure([A], env)
+        probe = t('test_other_audit_failures_are_never_downgraded')
+        with patch.object(c, 'info', return_value=self.NULL), patch.object(c, 'narinfo_status', return_value=404):
+            probe.retain({t.OLD: {'proofs': {}}}, {'stable-recent-1': t.OLD}, audit)
+        self.assertIn('::warning::', probe.output)
+        with patch.object(c, 'info', return_value=self.NULL), patch.object(c, 'narinfo_status', return_value=403):
+            with self.assertRaises(c.CommandFailure) as raised:
+                probe.retain({t.OLD: {'proofs': {}}}, {'stable-recent-1': t.OLD}, audit)
+        self.assertNotIn('::warning::', probe.output)
+        self.assertEqual(raised.exception.category, 'authorization')
 
 
 class CommandLabels(unittest.TestCase):
