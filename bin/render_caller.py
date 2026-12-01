@@ -22,6 +22,7 @@ jobs:
       id-token: write
       contents: write
       pull-requests: write
+      issues: write
       actions: write
       checks: read
       statuses: write

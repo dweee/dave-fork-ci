@@ -235,6 +235,25 @@ class MigrationSemantics(unittest.TestCase):
         self.assertEqual(job['permissions']['statuses'], 'write')
         self.assertEqual(job['permissions']['id-token'], 'write')
 
+    def test_migrated_callers_gain_issues_write_once_and_keep_other_permissions(self):
+        before = {'jobs': {'upstream': {
+            'uses': migration.CALLER + '1' * 40,
+            'permissions': {'id-token': 'write', 'contents': 'write', 'pull-requests': 'write', 'actions': 'write',
+                            'checks': 'read', 'statuses': 'write'},
+            'with': {'tool-repository': 'dweee/dave-fork-ci', 'tool-revision': '1' * 40}}}}
+        after, _ = migration.migrate_document(before, '2' * 40)
+        permissions = after['jobs']['upstream']['permissions']
+        self.assertEqual(permissions, before['jobs']['upstream']['permissions'] | {'issues': 'write'})
+        self.assertEqual(migration.migrate_document(after, '2' * 40)[0], after)
+        read, _ = migration.migrate_document({'jobs': {'upstream': dict(
+            before['jobs']['upstream'], permissions={'contents': 'write', 'issues': 'read'})}}, '2' * 40)
+        self.assertEqual(read['jobs']['upstream']['permissions']['issues'], 'write')
+
+    def test_issues_write_is_added_to_callers_only_not_to_native_jobs(self):
+        after, _ = migration.migrate_document(native_workflow())
+        for job in after['jobs'].values():
+            self.assertNotIn('issues', job.get('permissions', {}))
+
     def test_already_migrated_workflow_loses_its_attic_names_once(self):
         document = {'jobs': {
             'test': {'runs-on': 'ubuntu-24.04', 'steps': [
