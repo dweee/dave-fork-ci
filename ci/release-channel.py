@@ -119,6 +119,10 @@ class ProofMismatch(ValueError):
     """The cache serves a closure that differs from one recorded proof."""
 
 
+class ArchiveProofMismatch(ValueError):
+    """A retained archive preserves a different proof than the one being audited."""
+
+
 class CacheMissing(CommandFailure, ValueError):
     """The cache serves no metadata for a required path (never fetched locally)."""
 
@@ -434,20 +438,23 @@ def remote_env(env, directory):
 def parallel_map(function, items, workers):
     """Ordered results of function over items.
 
-    The first failure to happen cancels the members not yet started and is raised
-    once the in-flight ones finish; members are never left running behind it.
+    The first failure cancels the members not yet started. Once the in-flight ones
+    finish, a failure other than CacheMissing wins over a cache miss and is raised;
+    members are never left running behind it.
     """
     if not items:
         return []
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         futures = [pool.submit(function, item) for item in items]
         done, pending = wait(futures, return_when=FIRST_EXCEPTION)
-        failed = [f for f in futures if f in done and f.exception() is not None]
-        if failed:
+        if any(f.exception() is not None for f in done):
             for future in pending:
                 future.cancel()
             wait(pending)
-            raise failed[0].exception()
+            # Judge every worker that ran, not just the first batch: a confirmed
+            # cache miss must never hide a transport or authorization failure.
+            errors = [f.exception() for f in futures if not f.cancelled() and f.exception() is not None]
+            raise next((e for e in errors if not isinstance(e, CacheMissing)), errors[0])
         return [future.result() for future in futures]
 
 
@@ -774,7 +781,7 @@ def archived_manifest(directory, rules, sha, system, record, roots):
     closure = digest({'roots': sorted(roots), 'metadata': expected})
     proof = digest({'commit': sha, 'policy': digest(rules), 'system': system, 'closure': closure})
     if proof != record['proofs'].get(system):
-        raise ValueError('Retained archive differs from original build proof')
+        raise ArchiveProofMismatch('Retained archive differs from original build proof')
     paths = value.get('archivedPaths')
     if (not isinstance(paths, list) or not paths or any(not isinstance(p, str) for p in paths)
             or len(paths) != len(set(paths))
@@ -884,7 +891,13 @@ def audit(rules, sha, system, record, env, flake=None, expression=None):
         raise ValueError('Release source/policy differs from immutable proof')
     phase('evaluate-retained-roots')
     roots = evaluated_roots(rules, system, flake, expression, env)
-    archive = retained_archive(rules, sha, system, record, roots, env)
+    try:
+        archive = retained_archive(rules, sha, system, record, roots, env)
+    except ArchiveProofMismatch:
+        # The archive preserves another tag's proof of this commit. It is extra
+        # evidence, not a gate: verify this proof against the live cache instead.
+        print('Retained archive does not match this tag\'s proof; verifying the live cache', flush=True)
+        archive = None
     phase('discover-retained-closure')
     expected = archive[0] if archive else remote_closure(roots, env)
     phase('verify-retained-cache')

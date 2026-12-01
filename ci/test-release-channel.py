@@ -927,6 +927,90 @@ class ConflictingProofsOnOneCommit(unittest.TestCase):
             self.retain(['stable'], {'tested': miss})
 
 
+class HardErrorsBeatCacheMisses(unittest.TestCase):
+    def verify_with(self, member_status):
+        import time
+        started = Event()
+        def info(paths, env, origin):
+            if paths[0] == A:
+                started.wait(5)                   # the other lookup is in flight
+                return {A: None}                  # confirmed miss, finishing first
+            started.set()
+            time.sleep(0.3)
+            return {B: None}                      # a slower lookup that fails differently
+        def status(origin, path, env):
+            return 404 if path == A else member_status
+        expected = {A: dict(ENTRY, references=[B]), B: ENTRY}
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'narinfo_status', side_effect=status):
+            c.verify([A], expected, {})
+
+    def test_a_concurrent_503_or_403_wins_over_a_root_miss(self):
+        for status, category in [(503, 'transport'), (403, 'authorization')]:
+            with self.subTest(status=status), self.assertRaises(c.CommandFailure) as raised:
+                self.verify_with(status)
+            self.assertNotIsInstance(raised.exception, c.CacheMissing)
+            self.assertEqual(raised.exception.category, category)
+
+    def test_only_misses_raise_cache_missing(self):
+        with self.assertRaises(c.CacheMissing):
+            self.verify_with(404)
+
+    def test_parallel_map_raises_the_hard_error_even_when_it_finishes_last(self):
+        started = Event()
+        def work(item):
+            if item == 0:
+                started.wait(5)
+                raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
+            started.set()
+            __import__('time').sleep(0.2)
+            raise c.CommandFailure('transport (exit 1)', 'transport')
+        with self.assertRaises(c.CommandFailure) as raised:
+            c.parallel_map(work, [0, 1], 2)
+        self.assertEqual(raised.exception.category, 'transport')
+
+
+class ArchiveIsEvidenceNotAGate(unittest.TestCase):
+    RULES = {'targets': {'x86_64-linux': []}}
+    SHA = 'a'*40
+
+    def proof(self, closure):
+        return c.digest({'commit': self.SHA, 'policy': c.digest(self.RULES), 'system': 'x86_64-linux', 'closure': closure})
+
+    def record(self, closure):
+        return {'commit': self.SHA, 'policy': c.digest(self.RULES), 'activationAuthorized': False,
+                'proofs': {'x86_64-linux': self.proof(closure)}}
+
+    def audit(self, record, archive_error=None, live='c'*64):
+        archive = (patch.object(c, 'retained_archive', side_effect=archive_error) if archive_error
+                   else patch.object(c, 'retained_archive', return_value=None))
+        with patch.object(c, 'evaluated_roots', return_value=[A]), archive, \
+                patch.object(c, 'remote_closure', return_value={A: ENTRY}), patch.object(c, 'verify', return_value=live), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return c.audit(self.RULES, self.SHA, 'x86_64-linux', record, {})
+
+    def test_a_proof_the_archive_does_not_preserve_verifies_against_the_live_cache(self):
+        result = self.audit(self.record('c'*64), archive_error=c.ArchiveProofMismatch('differs'))
+        self.assertEqual(result['proof'], self.proof('c'*64))
+
+    def test_when_the_live_cache_does_not_match_either_the_audit_still_fails(self):
+        with self.assertRaises(c.ProofMismatch):
+            self.audit(self.record('d'*64), archive_error=c.ArchiveProofMismatch('differs'))
+
+    def test_other_archive_errors_stay_fatal(self):
+        with self.assertRaises(ValueError) as raised:
+            self.audit(self.record('c'*64), archive_error=ValueError('Invalid retained archive payload'))
+        self.assertNotIsInstance(raised.exception, c.ArchiveProofMismatch)
+
+    def test_the_archive_check_raises_the_dedicated_mismatch_type(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(c, 'archived_manifest', side_effect=c.ArchiveProofMismatch('x')), \
+                patch.object(c, 'run', return_value=''), patch.object(c, 'ROOT', Path(directory)):
+            (Path(directory)/'ci').mkdir()
+            (Path(directory)/'ci/retained-archives.json').write_text(json.dumps(
+                {'version': 1, 'releases': {self.SHA: {'x86_64-linux': '/nix/store/' + 'z'*0 + '0'*32 + '-retained-release'}}}))
+            with self.assertRaises(c.ArchiveProofMismatch):
+                c.retained_archive({}, self.SHA, 'x86_64-linux', {}, [A], {})
+
+
 class CommandLabels(unittest.TestCase):
     def test_label_is_program_and_subcommand_without_arguments(self):
         self.assertEqual(c.command_label(('git', '-C', '/tmp/x', 'fetch', 'https://u:secret@h/r.git', 'abc')), 'git fetch')
