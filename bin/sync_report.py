@@ -27,6 +27,13 @@ MAX_PATHS = 20
 # The only failing steps a build job may claim. Anything else is ignored.
 BUILD_STEPS = {'scan': 'Incoming history secret scan', 'build': 'Package build and fork checks'}
 OK_RESULTS = {'success', 'skipped'}
+DEFAULT_AUTHOR = 'github-actions[bot]'
+# A deterministic failure is skipped only this long; after that it is retried anyway.
+RETRY_AFTER = datetime.timedelta(hours=24)
+INFRA = re.compile(r'(?i)unable to download|connection (?:reset|refused|timed out|closed)|timed out|timeout|'
+                   r'could not resolve|temporary failure|no space left|http error|http/[12][.0-9]* 5\d\d|'
+                   r'rate limit|cannot connect|substituter|disk quota|runner.*(?:lost|shutdown)|'
+                   r'the operation was canceled|broken pipe|tls|ssl')
 JOBS = ('prepare', 'build', 'cache', 'gate', 'promote')
 
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])')
@@ -39,7 +46,10 @@ SECRETS = [
     re.compile(r'(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}'),
     re.compile(r'(?i)(x-access-token:)[^\s@]+'),
     re.compile(r'(?i)(authorization[ \t]*[:=][ \t]*)\S+(?:[ \t]+\S+)?'),
-    re.compile(r'(?i)\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential)[A-Za-z0-9_.-]*\s*[=:]\s*)["\']?[^\s"\']+'),
+    # key/value forms: env, YAML, and JSON with a quoted key and a quoted (possibly spaced) value
+    re.compile(r'''(?i)(["']?[A-Za-z0-9_.-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential|auth|signature|key)[A-Za-z0-9_.-]{0,40}["']?\s*[:=]\s*)(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;&}\]]+)'''),
+    # secrets carried in URL query strings
+    re.compile(r'''(?i)([?&;][A-Za-z0-9_.%-]{0,40}(?:token|key|secret|sig|signature|auth|passw(?:or)?d|credential|code|jwt)[A-Za-z0-9_.%-]{0,40}=)[^&\s#"']+'''),
     re.compile(r'(?i)(://[^/\s:@]+:)[^/\s@]+(?=@)'),
 ]
 REDACTED = '[redacted]'
@@ -62,8 +72,8 @@ def redact(text, secrets=()):
 def sanitize_line(line, secrets=()):
     """One line, safe for a Markdown code block and free of credentials."""
     line = redact(line, secrets)
-    # Never let an excerpt close the code fence, forge the marker, or ping someone.
-    line = line.replace('```', "'''").replace('<!--', '<!-').replace('-->', '->').replace('@', '@\u200b')
+    # Never let an excerpt forge the marker or ping someone. Fences are sized at render time.
+    line = line.replace('<!--', '<!-').replace('-->', '->').replace('@', '@\u200b')
     if len(line) > MAX_LINE:
         line = line[:MAX_LINE - 1] + '\u2026'
     return line.rstrip()
@@ -73,7 +83,8 @@ def sanitize_lines(value, secrets=(), max_lines=MAX_LINES, max_chars=MAX_CHARS, 
     """Bounded, sanitized list of non-empty lines from text or a list of lines."""
     lines = value.splitlines() if isinstance(value, str) else [str(v) for v in value]
     # Strip secrets before dropping blanks: a private key spans several lines.
-    lines = redact('\n'.join(lines), secrets).split('\n') if lines else []
+    # Bound each line before the regexes run so hostile output cannot make redaction slow.
+    lines = redact('\n'.join(l[:2000] for l in lines), secrets).split('\n') if lines else []
     lines = [sanitize_line(line, secrets) for line in lines]
     lines = [line for line in lines if line.strip()]
     lines = lines[-max_lines:] if keep == 'tail' else lines[:max_lines]
@@ -105,9 +116,11 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def fingerprint(base, state):
-    """Identity of one sync attempt: the fork head plus every resolved upstream revision."""
-    return hashlib.sha256(json.dumps({'base': base, 'state': state}, sort_keys=True).encode()).hexdigest()
+def fingerprint(base, state, context=''):
+    """Identity of one sync attempt: fork head, resolved upstream revisions, and the
+    controller revision plus workflow inputs (`context`), so a controller bump retries."""
+    return hashlib.sha256(json.dumps({'base': base, 'state': state, 'context': context},
+                                     sort_keys=True).encode()).hexdigest()
 
 
 def encode_marker(data):
@@ -128,57 +141,111 @@ def decode_marker(body):
     return data if isinstance(data, dict) else None
 
 
-def find_issue(call, repository):
-    """Oldest open issue carrying both the label and a well-formed marker."""
+SHA = re.compile(r'[0-9a-f]{40}')
+STAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
+REQUIRED = {'version', 'fingerprint', 'attempts', 'first_seen', 'last_checked', 'last_attempt_at', 'deterministic'}
+OPTIONAL = {'base', 'upstream', 'last_run'}
+
+
+def valid_marker(data):
+    """The marker exactly as this module writes it, or None. Nothing else is trusted."""
+    if not isinstance(data, dict) or not REQUIRED <= set(data) <= REQUIRED | OPTIONAL:
+        return None
+    text = lambda key, pattern: isinstance(data.get(key), str) and pattern.fullmatch(data[key])
+    attempts = data['attempts']
+    upstream = data.get('upstream', {})
+    ok = (data['version'] == 1 and type(data['deterministic']) is bool
+          and type(attempts) is int and 1 <= attempts <= 1000000
+          and (data['fingerprint'] == '' or text('fingerprint', re.compile(r'[0-9a-f]{64}')))
+          and all(text(k, STAMP) for k in ('first_seen', 'last_checked', 'last_attempt_at'))
+          and (data.get('base', '') == '' or text('base', SHA))
+          and (data.get('last_run', '') == '' or text('last_run', re.compile(r'\d{1,20}')))
+          and isinstance(upstream, dict) and set(upstream) <= {'branch', 'release'}
+          and all(isinstance(v, str) and SHA.fullmatch(v) for v in upstream.values()))
+    return data if ok else None
+
+
+def trusted_author(env=None):
+    return (env if env is not None else os.environ).get('FORK_CI_ISSUE_AUTHOR') or DEFAULT_AUTHOR
+
+
+def find_issue(call, repository, author=None):
+    """Oldest open issue we wrote: right label, authored by the workflow identity, valid marker.
+
+    Issue bodies are editable by anyone who can edit issues, so an issue from any other
+    author, or with an unexpected marker, is ignored rather than obeyed."""
+    author = author or trusted_author()
     found = call('GET', 'repos/' + repository + '/issues?labels=' + LABEL + '&state=open&per_page=100') or []
-    for issue in sorted((i for i in found if isinstance(i, dict) and 'pull_request' not in i),
-                        key=lambda i: i.get('number', 0)):
-        marker = decode_marker(issue.get('body'))
+    for issue in sorted((i for i in found if isinstance(i, dict) and 'pull_request' not in i
+                         and isinstance(i.get('user'), dict) and i['user'].get('login') == author
+                         and isinstance(i.get('number'), int)),
+                        key=lambda i: i['number']):
+        marker = valid_marker(decode_marker(issue.get('body')))
         if marker is not None:
             return issue, marker
     return None, None
 
 
-def unchanged_attempt(call, repository, digest, event):
-    """The recorded marker when this exact attempt already failed; a manual run always retries."""
+def parse_stamp(value):
+    return datetime.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+
+
+def unchanged_attempt(call, repository, digest, event, stamp=None):
+    """The marker when this exact attempt already failed deterministically and recently.
+
+    Manual runs, empty fingerprints, transient or unclassified failures, and attempts
+    older than RETRY_AFTER all retry."""
     if event == 'workflow_dispatch' or not digest:
         return None
     issue, marker = find_issue(call, repository)
-    if issue and marker.get('fingerprint') == digest:
-        return marker
-    return None
+    if not issue or marker['fingerprint'] != digest or not marker['deterministic']:
+        return None
+    if parse_stamp(stamp or now()) - parse_stamp(marker['last_attempt_at']) >= RETRY_AFTER:
+        return None
+    return marker
 
 
-def code_block(lines):
-    return '```text\n' + '\n'.join(lines) + '\n```'
+def fenced(lines):
+    """A code fence longer than any backtick run inside, so content cannot escape it."""
+    text = '\n'.join(lines)
+    longest = max((len(run) for run in re.findall(r'`+', text)), default=0)
+    fence = '`' * max(3, longest + 1)
+    return fence + 'text\n' + text + '\n' + fence
+
+
+def md_escape(value):
+    return re.sub(r'([\\`*_\[\]<>|#&~@!()])', r'\\\1', value)
 
 
 def render_body(marker, failures, repository, run_url):
     base, upstream = marker.get('base') or '', marker.get('upstream') or {}
-    short = lambda sha: '`' + sha[:12] + '`' if isinstance(sha, str) and sha else 'unknown'
-    link = lambda sha: ('[' + sha[:12] + '](https://github.com/' + repository + '/commit/' + sha + ')'
-                        if re.fullmatch(r'[0-9a-f]{40}', sha or '') else short(sha))
+    link = lambda sha: ('[`' + sha[:12] + '`](https://github.com/' + repository + '/commit/' + sha + ')'
+                        if SHA.fullmatch(sha or '') else 'unknown')
     out = [encode_marker(marker), '',
            'The scheduled upstream sync cannot produce a tested candidate. This issue is maintained by the '
            'shared fork CI controller and closes itself after the next successful sync.', '',
            '| | |', '|---|---|',
-           '| Failing step | ' + ', '.join(sorted({f['step'] for f in failures})) + ' |',
+           '| Failing step | ' + ', '.join(sorted({md_escape(f['step']) for f in failures})) + ' |',
            '| Fork default branch | ' + link(base) + ' |']
     for name in sorted(upstream):
-        out.append('| Upstream ' + name + ' | ' + (link(upstream[name]) if isinstance(upstream[name], str) else short('')) + ' |')
+        out.append('| Upstream ' + name + ' | ' + link(upstream[name]) + ' |')
     out += ['| Latest failed run | ' + run_url + ' |',
             '| First seen | ' + marker['first_seen'] + ' |',
             '| Failed attempts | ' + str(marker['attempts']) + ' |',
             '| Last checked | ' + marker['last_checked'] + ' |', '']
+    # Everything derived from fork or upstream content (paths, messages, output) is literal
+    # text inside a code fence; only fixed strings and validated values appear outside one.
     for failure in failures:
-        out += ['### ' + failure['step'], '', failure['message'], '']
+        out += ['### ' + md_escape(failure['step']), '', 'Diagnostic:', '', fenced([failure['message']]), '']
         if failure.get('paths'):
-            out += ['Conflicting or blocked paths:', ''] + ['- `' + p + '`' for p in failure['paths']] + ['']
+            out += ['Conflicting or blocked paths:', '', fenced(failure['paths']), '']
         if failure.get('lines'):
-            out += ['Last output lines (sanitized, bounded):', '', code_block(failure['lines']), '']
-    out += ['The sync is not retried while the fork default branch and the upstream revisions stay as listed '
-            'above; any change on either side retries on the next schedule. Run the sync workflow manually '
-            '(`workflow_dispatch`) to retry unchanged inputs, for example after a transient runner failure.']
+            out += ['Last output lines (sanitized, bounded):', '', fenced(failure['lines']), '']
+    out += ['The sync is not retried while the fork default branch, the upstream revisions and the controller '
+            'revision stay as listed above and the failure is deterministic (a conflict, a protected-path change '
+            'or a build or test failure), but never for longer than 24 hours since the last attempt. Any change '
+            'retries on the next schedule. Run the sync workflow manually (`workflow_dispatch`) to retry '
+            'immediately.']
     return '\n'.join(out) + '\n'
 
 
@@ -193,7 +260,8 @@ def clean_failure(raw, secrets=()):
     paths = [sanitize_line(str(p), secrets)[:200] for p in (raw.get('paths') or [])[:MAX_PATHS]]
     return {'step': sanitize_message(raw.get('step') or 'Upstream sync', secrets)[:120],
             'message': sanitize_message(raw.get('message') or 'The step failed; see the run log.', secrets),
-            'paths': paths, 'lines': sanitize_lines(raw.get('lines') or [], secrets)}
+            'paths': paths, 'lines': sanitize_lines(raw.get('lines') or [], secrets),
+            'deterministic': raw.get('deterministic') is True}
 
 
 def upsert_failure(call, repository, ctx, failures, run_url, stamp=None):
@@ -204,9 +272,10 @@ def upsert_failure(call, repository, ctx, failures, run_url, stamp=None):
     marker = {'version': 1, 'fingerprint': ctx.get('fingerprint') or '', 'base': ctx.get('base') or '',
               'upstream': ctx.get('upstream') or {}, 'first_seen': old.get('first_seen') or stamp,
               'attempts': int(old.get('attempts') or 0) + 1, 'last_checked': stamp,
-              'last_attempt_at': stamp, 'last_run': ctx.get('run_id') or ''}
+              'last_attempt_at': stamp, 'last_run': ctx.get('run_id') or '',
+              'deterministic': bool(failures) and all(f.get('deterministic') for f in failures)}
     body = render_body(marker, failures, repository, run_url)
-    title = 'Upstream sync blocked: ' + failures[0]['step']
+    title = 'Upstream sync blocked: ' + failures[0]['step'].replace('`', "'")
     if issue is None:
         ensure_label(call, repository)
         created = call('POST', 'repos/' + repository + '/issues',
@@ -217,7 +286,7 @@ def upsert_failure(call, repository, ctx, failures, run_url, stamp=None):
     if marker['fingerprint'] != old.get('fingerprint'):
         call('POST', 'repos/' + repository + '/issues/' + str(issue['number']) + '/comments',
              {'body': 'The inputs changed and the sync failed again (attempt ' + str(marker['attempts']) +
-                      '): ' + failures[0]['step'] + '. Run ' + run_url + '.'})
+                      '): ' + md_escape(failures[0]['step']) + '. Run ' + run_url + '.'})
     print('Updated upstream sync issue #' + str(issue['number']) + ' (attempt ' + str(marker['attempts']) + ')')
 
 
@@ -304,6 +373,9 @@ def build_failures(directory, secrets=()):
         record = clean_failure({'step': BUILD_STEPS[raw['step']] + (' (' + system + ')' if system else ''),
                                 'message': 'The step failed on the candidate merge; the end of its output follows.',
                                 'lines': raw.get('lines') or []}, secrets)
+        # Decided here from the sanitized output, never taken from the artifact: a compile,
+        # test or scan failure is deterministic unless the output shows an infrastructure fault.
+        record['deterministic'] = not INFRA.search('\n'.join(record['lines']))
         out.append(record)
     return out
 

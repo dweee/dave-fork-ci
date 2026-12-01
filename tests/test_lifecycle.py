@@ -92,9 +92,12 @@ class LifecycleTests(fixtures.MergeTests):
         self.assertEqual(self.prepare('second'), {'changed': 'false'})
 
     def failed_issue(self, fingerprint, run='111'):
+        stamp = sync_report.now()
         marker = {'version': 1, 'fingerprint': fingerprint, 'first_seen': '2026-11-26T00:00:00Z',
-                  'last_run': run, 'attempts': 3}
-        return [{'number': 7, 'body': sync_report.encode_marker(marker) + '\nbody', 'labels': []}]
+                  'last_run': run, 'attempts': 3, 'last_checked': stamp, 'last_attempt_at': stamp,
+                  'deterministic': True}
+        return [{'number': 7, 'body': sync_report.encode_marker(marker) + '\nbody',
+                 'user': {'login': sync_report.DEFAULT_AUTHOR}}]
 
     def test_unchanged_inputs_since_a_failed_attempt_skip_merge_and_build(self):
         first = self.prepare('first')
@@ -120,6 +123,44 @@ class LifecycleTests(fixtures.MergeTests):
         with patch.object(ci, 'github_call', side_effect=lambda *a, **k: issues), \
                 patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
             self.assertEqual(self.prepare('changed')['changed'], 'true')
+
+    def test_controller_bump_or_input_change_gives_a_new_fingerprint_and_retries(self):
+        with patch.dict(os.environ, {'FORK_CI_INPUTS': json.dumps({'tool-revision': 'a' * 40, 'cache': True})}):
+            first = self.prepare('first')
+        issues = self.failed_issue(first['fingerprint'])
+        bumped = json.dumps({'tool-revision': 'b' * 40, 'cache': True})
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: issues), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule', 'FORK_CI_INPUTS': bumped}):
+            retried = self.prepare('bumped')
+        self.assertEqual(retried['changed'], 'true')
+        self.assertNotEqual(retried['fingerprint'], first['fingerprint'])
+        same = json.dumps({'cache': True, 'tool-revision': 'a' * 40})
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: issues), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule', 'FORK_CI_INPUTS': same}):
+            self.assertEqual(self.prepare('same')['changed'], 'false')
+
+    def test_a_foreign_authored_issue_does_not_suppress_the_sync(self):
+        first = self.prepare('first')
+        issues = self.failed_issue(first['fingerprint'])
+        issues[0]['user'] = {'login': 'contributor'}
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: issues), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
+            self.assertEqual(self.prepare('foreign')['changed'], 'true')
+
+    def test_an_old_or_transient_failed_attempt_is_retried(self):
+        first = self.prepare('first')
+        issues = self.failed_issue(first['fingerprint'])
+        body = issues[0]['body'].replace(sync_report.decode_marker(issues[0]['body'])['last_attempt_at'].replace('-', '\\u002d'), '2020\\u002d01\\u002d01T00:00:00Z')
+        old = [dict(issues[0], body=body)]
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: old), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
+            self.assertEqual(self.prepare('old')['changed'], 'true')
+        marker = sync_report.decode_marker(issues[0]['body'])
+        marker['deterministic'] = False
+        flaky = [dict(issues[0], body=sync_report.encode_marker(marker))]
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: flaky), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
+            self.assertEqual(self.prepare('flaky')['changed'], 'true')
 
     def test_unreadable_issues_never_stop_a_sync(self):
         def forge(*args, **kwargs):

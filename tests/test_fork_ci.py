@@ -236,6 +236,17 @@ class MergeTests(unittest.TestCase):
         self.assertNotIn('ghp_', failure['message'])
         self.assertFalse(failure['transient'])
 
+    def test_only_deterministic_blocks_are_marked_for_skipping(self):
+        target = self.upstream('upstream.txt', 'upstream side\n')
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        (self.repo / 'upstream.txt').write_text('fork side\n')
+        self.base = self.commit('fork edits the same line')
+        with self.assertRaises(ci.Blocked) as caught:
+            self.candidate(target)
+        self.assertTrue(caught.exception.deterministic)
+        self.assertFalse(ci.Blocked('Git fetch failed', transient=True).deterministic)
+        self.assertFalse(ci.Blocked('anything else').deterministic)
+
     def test_removed_custom_path_is_blocked(self):
         ci.git(self.repo, 'checkout', '--detach', self.base)
         (self.repo / 'local-patch.txt').unlink()

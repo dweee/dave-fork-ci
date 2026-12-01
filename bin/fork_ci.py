@@ -30,10 +30,12 @@ STATE = '.fork-ci/upstream-state.json'
 
 
 class Blocked(RuntimeError):
-    def __init__(self, message, paths=None, transient=False):
+    def __init__(self, message, paths=None, transient=False, deterministic=False):
         super().__init__(message)
         self.paths = list(paths or [])
         self.transient = transient
+        # True only when the same inputs will always fail the same way (conflict, protected path).
+        self.deterministic = deterministic
 
 
 # What the run was doing, and what it knew, when it stopped. Reported to the issue job.
@@ -217,7 +219,7 @@ def restore_protected(repo, base, policy):
         left = unmerged(repo)
         git(repo, 'merge', '--abort', check=False)
         raise Blocked('Conflicts remain in protected paths after keeping the fork versions; resolve locally',
-                      paths=left)
+                      paths=left, deterministic=True)
 
 
 def guard(repo, base, head, policy, allow_state=False):
@@ -227,12 +229,12 @@ def guard(repo, base, head, policy, allow_state=False):
                and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
     if blocked:
         raise Blocked('Upstream changes control/protected files (' + ', '.join(ascii(p) for p in blocked[:10])
-                      + '); local review is required', paths=blocked)
+                      + '); local review is required', paths=blocked, deterministic=True)
     for path in ['flake.nix', '.fork-ci.json', *policy.get('required_paths', [])]:
         mode = text(repo, 'ls-tree', head, '--', path).split(' ', 1)[0]
         if mode not in ('100644', '100755', '040000'):
             raise Blocked('Required fork path ' + ascii(path) + ' was removed or replaced by a symlink/submodule',
-                          paths=[path])
+                          paths=[path], deterministic=True)
 
 
 def merge_candidate(repo, base, targets, policy, state):
@@ -259,7 +261,7 @@ def merge_candidate(repo, base, targets, policy, state):
                     more = ' (and ' + str(len(conflicts) - 10) + ' more)' if len(conflicts) > 10 else ''
                     raise Blocked('Merging upstream ' + target[:12] + ' into the fork conflicts in '
                                   + str(len(conflicts)) + ' path(s) and requires local resolution: '
-                                  + paths + more, paths=conflicts)
+                                  + paths + more, paths=conflicts, deterministic=True)
                 raise Blocked('Git could not start the merge of upstream ' + target[:12])
         step('check merged candidate against protected paths')
         restore_protected(repo, base, policy)
@@ -349,7 +351,7 @@ def prepare(args):
     if (previous is not None and json.loads(previous) == state) or not targets:
         emit({'changed': 'false'})
         return
-    PROGRESS['fingerprint'] = sync_report.fingerprint(base, state)
+    PROGRESS['fingerprint'] = sync_report.fingerprint(base, state, attempt_context())
     seen = failed_before(args, PROGRESS['fingerprint'])
     if seen:
         print('Unchanged since failed attempt ' + str(seen.get('last_run')) + ': fork ' + base[:12]
@@ -368,9 +370,9 @@ def prepare(args):
         if old.get('history_exclude', []) != state.get('history_exclude', []):
             raise Blocked('History exclusion policy changed; local review required')
         if old.get('branch') and state.get('branch') and git(repo, 'merge-base', '--is-ancestor', old['branch'], state['branch'], check=False).returncode:
-            raise Blocked('Upstream branch was rewritten (recorded ' + old['branch'][:12] + ' is not an ancestor of ' + state['branch'][:12] + '); local review required')
+            raise Blocked('Upstream branch was rewritten (recorded ' + old['branch'][:12] + ' is not an ancestor of ' + state['branch'][:12] + '); local review required', deterministic=True)
         if old.get('release') and state.get('release') and old['release']['tag'] == state['release']['tag'] and old['release']['sha'] != state['release']['sha']:
-            raise Blocked('Upstream release tag ' + old['release']['tag'] + ' moved from ' + old['release']['sha'][:12] + ' to ' + state['release']['sha'][:12] + '; local review required')
+            raise Blocked('Upstream release tag ' + old['release']['tag'] + ' moved from ' + old['release']['sha'][:12] + ' to ' + state['release']['sha'][:12] + '; local review required', deterministic=True)
     step('merge upstream into fork')
     candidate = merge_candidate(repo, base, targets, policy, state)
     branch = 'sync/upstream/' + candidate
@@ -380,6 +382,16 @@ def prepare(args):
           'fingerprint': PROGRESS['fingerprint'], 'upstream': PROGRESS['upstream'],
           'matrix': {'include': [{'system': r['system'], 'runner': policy_runner(r)}
                                  for r in policy['matrix']]}})
+
+
+def attempt_context():
+    """Controller revision and workflow inputs (toJSON(inputs) holds tool-revision), so a
+    controller bump or input change is a different attempt and retries."""
+    raw = os.environ.get('FORK_CI_INPUTS', '')
+    try:
+        return json.dumps(json.loads(raw), sort_keys=True) if raw else ''
+    except ValueError:
+        return raw
 
 
 def failed_before(args, digest):
@@ -578,6 +590,7 @@ def main():
         if args.phase != 'report':
             record = {'step': args.phase + ': ' + PROGRESS['step'], 'message': message,
                       'paths': getattr(error, 'paths', []),
+                      'deterministic': bool(getattr(error, 'deterministic', False)),
                       'transient': bool(getattr(error, 'transient', False)) or (
                           args.phase == 'prepare' and PROGRESS['step'].startswith('fetch')),
                       'base': PROGRESS['base'], 'fingerprint': PROGRESS['fingerprint'],
