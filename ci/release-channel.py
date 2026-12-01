@@ -171,6 +171,12 @@ def safe_detail(diagnostic):
     text = re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
     text = re.sub(r'(\bx-access-token:)\S+', r'\1***', text)
     text = re.sub(r'\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+', '***', text)
+    # URL query parameters and key=value / key: value forms carrying credentials.
+    text = re.sub(r'(?i)([?&;\s\'"]|^)((?:[a-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|apikey|api[_-]key|auth|credential|signature|sig|key)[a-z0-9_.-]*))=[^&\s\'"]+',
+                  r'\1\2=***', text)
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|private-token)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;|]+', r'\1: ***', text)
+    text = re.sub(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', r'\1 ***', text)
+    text = re.sub(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*', '***', text)
     return text[:300]
 
 
@@ -624,6 +630,52 @@ def verify_published(roots, expected, env):
     return digest({'roots': sorted(roots), 'metadata': expected})
 
 
+def narinfo_status(origin, path, env):
+    """HTTP status of a direct narinfo request, with the netrc credentials nix would use.
+
+    Nix 3.24.x reports a narinfo HTTP 403 as an absent path, so only this request
+    can tell a real miss (404) from a permission or server failure.
+    """
+    import netrc as netrc_module
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+    url = origin.rstrip('/') + '/' + path[len('/nix/store/'):][:32] + '.narinfo'
+    request = Request(url, method='GET')
+    host = urlsplit(url).hostname
+    netrc_file = env.get('NIKS3_NETRC_FILE') or os.environ.get('NIKS3_NETRC_FILE')
+    if netrc_file and host:
+        try:
+            auth = netrc_module.netrc(netrc_file).authenticators(host)
+        except (OSError, netrc_module.NetrcParseError):
+            auth = None
+        if auth:
+            import base64
+            request.add_header('Authorization', 'Basic ' + base64.b64encode((auth[0] + ':' + auth[2]).encode()).decode())
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    try:
+        with build_opener(NoRedirect).open(request, timeout=30) as response:
+            return response.status
+    except HTTPError as error:
+        error.close()
+        return error.code
+    except (OSError, HTTPException) as error:
+        raise CommandFailure('transport: cache narinfo request failed (' + type(error).__name__ + ')', 'transport') from None
+
+
+def confirm_cache_miss(origin, path, env, role):
+    """CacheMissing only for an explicit 404; any other answer is a hard error."""
+    status = narinfo_status(origin, path, env)
+    if status == 404:
+        return
+    if status in (401, 403):
+        raise CommandFailure('authorization: cache narinfo read returned HTTP ' + str(status) + ' for a ' + role, 'authorization')
+    if status >= 500 or status == 429 or status == 408:
+        raise CommandFailure('transport: cache narinfo read returned HTTP ' + str(status) + ' for a ' + role, 'transport')
+    raise CommandFailure('cache-metadata-mismatch: nix reported a ' + role + ' invalid but the cache answered HTTP '
+                         + str(status), 'cache-metadata-mismatch')
+
+
 def remote_closure(roots, env):
     """Discover signed remote metadata without realising or building outputs."""
     expected = {}
@@ -640,16 +692,12 @@ def remote_closure(roots, env):
                 try:
                     entry = info([path], reader, origin).get(path)
                 except CommandFailure as error:
-                    # `path is not valid` on a binary cache means it serves no
-                    # narinfo for the path (collected or never pushed).
-                    if error.category == 'missing-input-or-output':
-                        continue
-                    if path in roots or origin == UPSTREAM:
+                    # `path is not valid` is only a candidate miss: the pinned Nix
+                    # client also reports HTTP 403 that way. Timeouts, 5xx and
+                    # every other error are never discarded.
+                    if error.category != 'missing-input-or-output':
                         raise
-                    continue
-                except RuntimeError:
-                    if path in roots or origin == UPSTREAM:
-                        raise
+                    confirm_cache_miss(origin, path, reader, 'release root' if path in roots else 'closure member')
                     continue
                 if entry is not None:
                     expected[path] = metadata(entry)
@@ -954,11 +1002,16 @@ def retain(system):
                 try:
                     audit(historical, sha, system, record, env, flake=flake)
                 except CacheMissing as error:
-                    names = ', '.join(sorted(role for role, role_sha in roles.items() if role_sha == sha))
-                    if (record.get('retention') or {}).get(system):
-                        # Pinned in Niks3: it must still be there, so this is a real loss.
-                        raise CacheMissing(str(error) + ' (pinned ' + names + ' release ' + sha[:12] + ')') from None
-                    # Recorded before retention manifests existed, so nothing pins it
+                    held = sorted(role for role, role_sha in roles.items() if role_sha == sha)
+                    names = ', '.join(held)
+                    # A channel head (tested, stable or any non-recent role) is what
+                    # consumers resolve today: its closure must exist whether or not a
+                    # manifest pins it. Only extra recent releases may have expired.
+                    advertised = [role for role in held if '-recent-' not in role]
+                    if advertised or (record.get('retention') or {}).get(system):
+                        kind = 'advertised ' + ', '.join(advertised) if advertised else 'pinned ' + names
+                        raise CacheMissing(str(error) + ' (' + kind + ' release ' + sha[:12] + ')') from None
+                    # A non-advertised release recorded before retention manifests existed is not pinned
                     # and Niks3 collects it after its push-age window. The cache is the
                     # only source (builds are disabled), so it cannot be recovered here.
                     expired.append(sha)

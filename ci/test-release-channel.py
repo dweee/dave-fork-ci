@@ -474,44 +474,149 @@ class ExpiredRetainedReleases(unittest.TestCase):
             finally:
                 self.output = output.getvalue()
 
+    NOT_VALID = c.CommandFailure("missing-input-or-output (exit 1): error: path '<store-path> is not valid", 'missing-input-or-output')
+
     def test_root_missing_from_the_cache_is_a_precise_cache_miss_not_a_local_store_error(self):
-        not_valid = c.CommandFailure('missing-input-or-output (exit 1): error: path \'<store-path> is not valid', 'missing-input-or-output')
-        with patch.object(c, 'info', side_effect=not_valid) as info, patch.object(c, 'run') as run:
+        with patch.object(c, 'info', side_effect=self.NOT_VALID) as info, patch.object(c, 'narinfo_status', return_value=404) as status, \
+                patch.object(c, 'run') as run:
             with self.assertRaises(c.CacheMissing) as raised: c.remote_closure([A], {})
         self.assertEqual(raised.exception.category, 'cache-missing-output')
         self.assertIn('release root is not in the cache', str(raised.exception))
         self.assertEqual({call.args[2] for call in info.call_args_list}, {c.CACHE})  # never asked a local store
+        self.assertEqual(status.call_args.args[0], c.CACHE)
         run.assert_not_called()
 
-    def test_transport_failures_on_a_root_still_fail_as_before(self):
-        with patch.object(c, 'info', side_effect=c.CommandFailure('transport (exit 1)', 'transport')):
+    def test_not_valid_is_a_miss_only_when_a_direct_request_confirms_404(self):
+        for status, category in [(403, 'authorization'), (401, 'authorization'), (500, 'transport'), (503, 'transport'),
+                                 (429, 'transport'), (200, 'cache-metadata-mismatch')]:
+            with self.subTest(status=status), patch.object(c, 'info', side_effect=self.NOT_VALID), \
+                    patch.object(c, 'narinfo_status', return_value=status):
+                with self.assertRaises(c.CommandFailure) as raised: c.remote_closure([A], {})
+                self.assertNotIsInstance(raised.exception, c.CacheMissing)
+                self.assertEqual(raised.exception.category, category)
+        with patch.object(c, 'info', side_effect=self.NOT_VALID), \
+                patch.object(c, 'narinfo_status', side_effect=c.CommandFailure('transport: timed out', 'transport')):
             with self.assertRaises(c.CommandFailure) as raised: c.remote_closure([A], {})
-        self.assertNotIsInstance(raised.exception, c.CacheMissing)
+        self.assertEqual(raised.exception.category, 'transport')
+
+    def test_a_member_timeout_or_server_error_is_not_discarded_before_the_upstream_lookup(self):
+        for category in ['transport', 'authorization', 'daemon-unavailable', 'command-failed']:
+            asked = []
+            def info(paths, env, origin):
+                asked.append((paths[0], origin))
+                if paths[0] == A:
+                    return {A: dict(ENTRY, references=[B])}
+                raise c.CommandFailure(category + ' (exit 1)', category)
+            with self.subTest(category=category), patch.object(c, 'info', side_effect=info), \
+                    patch.object(c, 'narinfo_status') as status:
+                with self.assertRaises(c.CommandFailure) as raised: c.remote_closure([A], {})
+                self.assertEqual(raised.exception.category, category)
+                self.assertNotIsInstance(raised.exception, c.CacheMissing)
+                self.assertNotIn((B, c.UPSTREAM), asked)
+                status.assert_not_called()
+
+    def test_a_confirmed_member_miss_falls_through_to_the_upstream_cache(self):
+        def info(paths, env, origin):
+            if paths[0] == A: return {A: dict(ENTRY, references=[B])}
+            if origin == c.CACHE: raise self.NOT_VALID
+            return {B: ENTRY}
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'narinfo_status', return_value=404) as status:
+            self.assertEqual(set(c.remote_closure([A], {})), {A, B})
+        self.assertEqual(status.call_count, 1)
+
+    def test_narinfo_status_reads_the_http_status_with_netrc_basic_auth_and_no_redirects(self):
+        import base64, http.server, threading
+        seen = {}
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen['auth'] = self.headers.get('Authorization')
+                code = {'a'*32: 404, 'b'*32: 403, 'c'*32: 302}.get(self.path.rsplit('/', 1)[1][:32], 200)
+                self.send_response(code)
+                if code == 302: self.send_header('Location', 'http://127.0.0.1:1/x')
+                self.end_headers()
+            def log_message(self, *args): pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            origin = 'http://127.0.0.1:' + str(server.server_port) + '/oidc'
+            with tempfile.TemporaryDirectory() as directory:
+                netrc = Path(directory) / 'netrc'
+                netrc.write_text('machine 127.0.0.1 login user password fixture-pass\n')
+                netrc.chmod(0o600)
+                env = {'NIKS3_NETRC_FILE': str(netrc)}
+                for letter, code in [('a', 404), ('b', 403), ('c', 302), ('d', 200)]:
+                    with self.subTest(code=code):
+                        self.assertEqual(c.narinfo_status(origin, '/nix/store/' + letter*32 + '-x', env), code)
+                self.assertEqual(seen['auth'], 'Basic ' + base64.b64encode(b'user:fixture-pass').decode())
+        finally:
+            server.shutdown()
+        with self.assertRaises(c.CommandFailure) as raised:
+            c.narinfo_status('http://127.0.0.1:1', '/nix/store/' + 'a'*32 + '-x', {})
+        self.assertEqual(raised.exception.category, 'transport')
 
     def test_expired_unpinned_release_warns_and_the_remaining_releases_are_still_verified(self):
         records = {self.OLD: {'proofs': {}}, self.NEW: {'retention': {'x86_64-linux': self.MANIFEST}}}
-        roles = {'stable': self.OLD, 'tested': self.NEW}
+        roles = {'stable': self.NEW, 'stable-recent-1': self.OLD, 'tested': self.NEW}
         audited = []
         def audit(rules, sha, system, record, env, flake=None):
             audited.append(sha)
             if sha == self.OLD: raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
         self.retain(records, roles, audit)
         self.assertEqual(audited, [self.OLD, self.NEW])
-        self.assertIn('::warning::Unpinned stable release ' + self.OLD[:12], self.output)
+        self.assertIn('::warning::Unpinned stable-recent-1 release ' + self.OLD[:12], self.output)
         self.assertIn('1 of 2', self.output)
         self.assertIn('1 unpinned pre-manifest release(s) had already expired', self.output)
+
+    def test_advertised_release_without_a_manifest_still_fails_when_its_closure_is_missing(self):
+        # Current Darwin releases built through the shared daemon also lack a manifest.
+        for roles in [{'stable': self.OLD}, {'tested': self.OLD, 'tested-recent-1': self.OLD}, {'beta': self.OLD}]:
+            with self.subTest(roles=roles):
+                def audit(*args, **kwargs): raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
+                with self.assertRaises(c.CacheMissing) as raised:
+                    self.retain({self.OLD: {'proofs': {}}}, roles, audit)
+                self.assertIn('advertised ' + ', '.join(sorted(r for r in roles if '-recent-' not in r)) + ' release ' + self.OLD[:12],
+                              str(raised.exception))
+                self.assertNotIn('::warning::', self.output)
+
+    def test_an_expired_extra_release_does_not_hide_a_missing_advertised_one(self):
+        records = {self.OLD: {'proofs': {}}, self.NEW: {'proofs': {}}}
+        def audit(rules, sha, *args, **kwargs): raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
+        with self.assertRaises(c.CacheMissing) as raised:
+            self.retain(records, {'stable-recent-1': self.OLD, 'stable': self.NEW}, audit)
+        self.assertIn('advertised stable release ' + self.NEW[:12], str(raised.exception))
+        self.assertIn('::warning::Unpinned stable-recent-1', self.output)
 
     def test_missing_pinned_release_fails_and_names_the_role(self):
         records = {self.NEW: {'retention': {'x86_64-linux': self.MANIFEST}}}
         def audit(*args, **kwargs): raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
         with self.assertRaises(c.CacheMissing) as raised:
-            self.retain(records, {'tested': self.NEW, 'tested-recent-1': self.NEW}, audit)
-        self.assertIn('pinned tested, tested-recent-1 release ' + self.NEW[:12], str(raised.exception))
+            self.retain(records, {'tested-recent-1': self.NEW, 'stable-recent-2': self.NEW}, audit)
+        self.assertIn('pinned stable-recent-2, tested-recent-1 release ' + self.NEW[:12], str(raised.exception))
 
     def test_other_audit_failures_are_never_downgraded(self):
         def audit(*args, **kwargs): raise ValueError('Cached closure differs from the original build proof')
         with self.assertRaises(ValueError):
             self.retain({self.OLD: {'proofs': {}}}, {'stable': self.OLD}, audit)
+
+
+class RedactionForms(unittest.TestCase):
+    def test_credentials_in_urls_and_key_value_forms_are_removed(self):
+        secrets = ['s3cr3tvalue', 'abc123opaque', 'Zm9vOmJhcg==', 'hunter2', 'sig9999', 'AKIAEXAMPLE']
+        diagnostic = '\n'.join([
+            "error: unable to download 'https://cache.example/x.narinfo?token=s3cr3tvalue&Signature=sig9999&ok=1'",
+            "error: failed with api_key=abc123opaque password=hunter2 AWS_SECRET_ACCESS_KEY=AKIAEXAMPLE",
+            "error: header Authorization: Basic Zm9vOmJhcg== rejected"])
+        text = c.safe_detail(diagnostic)
+        for secret in secrets:
+            self.assertNotIn(secret, text)
+        self.assertIn('ok=1', text)
+        self.assertIn('token=***', text)
+
+    def test_bearer_and_jwt_values_are_removed(self):
+        jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl'
+        text = c.safe_detail('error: Bearer abcdef0123456789 and ' + jwt + ' and authorization=opaquetoken123')
+        for secret in ['abcdef0123456789', jwt, 'opaquetoken123']:
+            self.assertNotIn(secret, text)
 
 
 class CommandLabels(unittest.TestCase):
