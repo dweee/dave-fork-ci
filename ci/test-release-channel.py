@@ -683,8 +683,8 @@ class MergedReleaseTags(unittest.TestCase):
         for first, second in [(old, new), (new, old)]:
             merged = c.merge_records(first, second)
             self.assertEqual(merged['retention'], {'x86_64-linux': manifest})
-        with self.assertRaises(ValueError):
-            c.merge_records(old, dict(old, proofs={'x86_64-linux': 'q'}))
+        conflicting = c.merge_records(old, dict(old, proofs={'x86_64-linux': 'q'}))  # never raises
+        self.assertEqual(len(c.record_variants(conflicting)), 2)
 
     def test_ledger_keeps_the_manifest_when_stable_and_tested_tags_share_a_commit(self):
         manifest = '/nix/store/' + 'c'*32 + '-release-roots'
@@ -832,6 +832,99 @@ class EveryMissPathIsConfirmed(unittest.TestCase):
                 probe.retain({t.OLD: {'proofs': {}}}, {'stable-recent-1': t.OLD}, audit)
         self.assertNotIn('::warning::', probe.output)
         self.assertEqual(raised.exception.category, 'authorization')
+
+
+class ConflictingProofsOnOneCommit(unittest.TestCase):
+    """A stable promotion can republish a commit under a different proof."""
+    MANIFEST = ExpiredRetainedReleases.MANIFEST
+    RULES = ExpiredRetainedReleases.RULES
+
+    def ledger(self, tested_extra=None, stable_extra=None):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        repo = Path(directory.name)/'source'
+        def git(*args, env=None):
+            return c.subprocess.check_output(['git','-C',str(repo),*args], env=env, stderr=c.subprocess.PIPE, text=True).strip()
+        c.subprocess.run(['git','init','-q','-b','main',str(repo)],check=True)
+        git('config','user.name','Fixture'); git('config','user.email','fixture@example.invalid')
+        (repo/'f').write_text('1'); git('add','f'); git('commit','-qm','one')
+        sha = git('rev-parse','HEAD')
+        tested = dict({'commit': sha, 'proofs': {'x86_64-linux': 'p'*64}}, **(tested_extra or {}))
+        stable = dict({'commit': sha, 'proofs': {'x86_64-linux': 'q'*64}}, **(stable_extra or {}))
+        git('tag','-a','tested-'+sha,'-m',json.dumps(tested),env=dict(c.os.environ,GIT_COMMITTER_DATE='2020-01-01T00:00:00Z'))
+        git('tag','-a','stable-'+sha,'-m',json.dumps(stable),env=dict(c.os.environ,GIT_COMMITTER_DATE='2020-01-02T00:00:00Z'))
+        git('branch','tested',sha); git('branch','stable',sha)
+        rules = {'forge': 'github', 'remote': repo.as_uri(), 'repository': 'dweee/fixture'}
+        return sha, rules
+
+    def test_ledger_reads_two_tags_with_different_proofs_and_keeps_both(self):
+        sha, rules = self.ledger(stable_extra={'retention': {'x86_64-linux': self.MANIFEST}})
+        records, roles = c.release_ledger(rules)
+        variants = c.record_variants(records[sha])
+        self.assertEqual({v['tagChannel']: v['proofs']['x86_64-linux'] for v in variants}, {'tested': 'p'*64, 'stable': 'q'*64})
+        self.assertEqual(records[sha]['retention'], {'x86_64-linux': self.MANIFEST})
+        self.assertEqual(set(roles), {'tested', 'stable', 'tested-recent-1', 'stable-recent-1'})
+
+    def test_pin_release_succeeds_for_a_new_candidate_and_uses_each_roles_own_manifest(self):
+        other = '/nix/store/' + 'd'*32 + '-release-roots'
+        sha, rules = self.ledger(tested_extra={'retention': {'x86_64-linux': other}},
+                                 stable_extra={'retention': {'x86_64-linux': self.MANIFEST}})
+        records, roles = c.release_ledger(rules)
+        pins = c.retention_pins(rules, 'x86_64-linux', records, roles)
+        self.assertEqual(pins['dweee-fixture.x86_64-linux.tested'], other)
+        self.assertEqual(pins['dweee-fixture.x86_64-linux.stable'], self.MANIFEST)
+        pushes = []
+        with tempfile.TemporaryDirectory() as directory, patch.object(c, 'release_ledger', return_value=(records, roles)), \
+                patch.object(c, 'release_manifest', return_value=self.MANIFEST), \
+                patch.object(c, 'run', side_effect=lambda *a, env=None: pushes.append(a) or ''), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(c.pin_release(rules, 'x86_64-linux', [A], {}, {}, directory), self.MANIFEST)
+        self.assertTrue(any('--pins' in call for call in pushes))
+        self.assertEqual([call[call.index('--pin')+1] for call in pushes if '--pin' in call],
+                         ['dweee-fixture.x86_64-linux.candidate'])
+
+    def test_a_manifest_on_either_tag_still_pins_the_other_role(self):
+        sha, rules = self.ledger(stable_extra={'retention': {'x86_64-linux': self.MANIFEST}})
+        records, roles = c.release_ledger(rules)
+        pins = c.retention_pins(rules, 'x86_64-linux', records, roles)
+        self.assertEqual(set(pins.values()), {self.MANIFEST})
+        self.assertIn('dweee-fixture.x86_64-linux.tested', pins)
+
+    def retain(self, roles, outcomes):
+        sha, rules = self.ledger()
+        records, _ = c.release_ledger(rules)
+        checked = []
+        def audit(rules_, sha_, system, record, env, flake=None):
+            checked.append(record['proofs'][system])
+            outcome = outcomes.get(record['tagChannel'])
+            if outcome: raise outcome
+        probe = ExpiredRetainedReleases('test_other_audit_failures_are_never_downgraded')
+        try:
+            probe.retain({sha: records[sha]}, {r: sha for r in roles}, audit)
+        finally:
+            self.checked, self.output = checked, probe.output
+        return sha
+
+    def test_audit_checks_every_proof_of_the_commit(self):
+        self.retain(['tested', 'stable'], {})
+        self.assertEqual(sorted(self.checked), ['p'*64, 'q'*64])
+
+    def test_a_superseded_proof_of_a_non_advertised_tag_is_only_a_warning_when_another_verifies(self):
+        self.retain(['stable'], {'tested': c.ProofMismatch('Cached closure differs from the original build proof')})
+        self.assertEqual(len(self.checked), 2)
+        self.assertIn('::warning::The tested tag', self.output)
+
+    def test_an_advertised_proof_mismatch_or_a_lone_mismatch_still_fails(self):
+        with self.assertRaises(c.ProofMismatch):
+            self.retain(['tested', 'stable'], {'stable': c.ProofMismatch('Cached closure differs from the original build proof')})
+        with self.assertRaises(c.ProofMismatch):
+            self.retain(['stable-recent-1'], {t: c.ProofMismatch('x') for t in ('tested', 'stable')})
+
+    def test_missing_closure_rules_apply_once_to_the_commit(self):
+        miss = c.CacheMissing('cache-missing-output: a release root is not in the cache')
+        self.retain(['stable-recent-1'], {'tested': miss})
+        self.assertIn('::warning::Unpinned', self.output)
+        with self.assertRaises(c.CacheMissing):
+            self.retain(['stable'], {'tested': miss})
 
 
 class CommandLabels(unittest.TestCase):

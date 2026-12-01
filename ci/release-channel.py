@@ -115,6 +115,10 @@ class CommandFailure(RuntimeError):
         self.category = category
 
 
+class ProofMismatch(ValueError):
+    """The cache serves a closure that differs from one recorded proof."""
+
+
 class CacheMissing(CommandFailure, ValueError):
     """The cache serves no metadata for a required path (never fetched locally)."""
 
@@ -897,29 +901,39 @@ def audit(rules, sha, system, record, env, flake=None, expression=None):
             'expectedProof': recorded if isinstance(recorded, str) and re.fullmatch(r'[a-f0-9]{64}', recorded) else 'invalid',
             'actualProof': proof,
         }, sort_keys=True), flush=True)
-        raise ValueError('Cached closure differs from the original build proof')
+        raise ProofMismatch('Cached closure differs from the original build proof')
     print('Verified exact cached release outputs without source builds for ' + system)
     return {'commit': sha, 'system': system, 'policy': digest(rules), 'proof': proof, 'roots': roots}
 
 
-def merge_records(first, second):
-    """Combine the tested and stable tags of one commit; evidence from either survives.
+def record_variants(record):
+    """The immutable tag records behind one commit (one per tested/stable tag)."""
+    return record.get('variants') or [record]
 
-    Any retention manifest makes the release pinned, so it must not be lost to
-    whichever tag happens to be processed last.
+
+def merge_records(first, second):
+    """Combine the tested and stable tags of one commit; reading never fails.
+
+    Stable promotion can rebuild a commit and publish a different proof than the
+    tested tag, so distinct proofs are legitimate. Every tag record is kept under
+    `variants`; `proofs` and `retention` are the per-system union (first tag wins
+    a conflict) so any manifest keeps the release pinned.
     """
+    variants = []
+    for record in record_variants(first) + record_variants(second):
+        if record not in variants:
+            variants.append(record)
     merged = dict(first)
     for key in ('retention', 'proofs'):
         values = {}
-        for record in (first, second):
+        for record in variants:
             for system, value in (record.get(key) or {}).items():
-                if system in values and values[system] != value and key == 'proofs':
-                    raise ValueError('Release tags for one commit disagree about the proof')
                 values.setdefault(system, value)
         if values:
             merged[key] = values
     for key, value in second.items():
         merged.setdefault(key, value)
+    merged['variants'] = variants
     return merged
 
 
@@ -960,6 +974,7 @@ def release_ledger(rules):
                 raise ValueError('Immutable release tag points at the wrong revision')
             raw = run(*git, 'cat-file', 'tag', name)
             record = json.loads(raw.split('\n\n', 1)[1])
+            record['tagChannel'] = name.split('/')[-1].split('-')[0]
             result[sha] = merge_records(result[sha], record) if sha in result else record
         if any(sha not in result for sha in roles.values()):
             raise ValueError('Advertised channel has no immutable release tag')
@@ -1001,7 +1016,13 @@ def retention_pins(rules, system, records, roles):
     """Role pin name -> recorded manifest; releases from before manifests are skipped."""
     pins = {}
     for role, sha in sorted(roles.items()):
-        manifest = (records.get(sha, {}).get('retention') or {}).get(system)
+        record = records.get(sha, {})
+        channel = role.split('-recent-')[0]
+        own = [v for v in record_variants(record) if v.get('tagChannel') == channel]
+        manifest = next((m for m in ((v.get('retention') or {}).get(system) for v in own) if m is not None), None)
+        if manifest is None:
+            # Another tag of the same commit may carry the manifest: still pinned.
+            manifest = (record.get('retention') or {}).get(system)
         if manifest is None:
             print('Release for retention role ' + role + ' predates retention manifests; '
                   'Niks3 keeps it only for its push-age window', flush=True)
@@ -1058,8 +1079,14 @@ def retain(system):
                 run('git', '-C', tree, 'submodule', 'update', '--init', '--recursive', env=reader)
                 flake += '&submodules=1'
             if system in historical['targets']:
+                verified, mismatched = 0, []
                 try:
-                    audit(historical, sha, system, record, env, flake=flake)
+                    for variant in record_variants(record):
+                        try:
+                            audit(historical, sha, system, variant, env, flake=flake)
+                            verified += 1
+                        except ProofMismatch as error:
+                            mismatched.append((variant, error))
                 except CacheMissing as error:
                     held = sorted(role for role, role_sha in roles.items() if role_sha == sha)
                     names = ', '.join(held)
@@ -1076,6 +1103,17 @@ def retain(system):
                     expired.append(sha)
                     print('::warning::Unpinned ' + names + ' release ' + sha[:12] + ' for ' + system
                           + ' is no longer in the cache: ' + str(error), flush=True)
+                    continue
+                for variant, error in mismatched:
+                    channel = variant.get('tagChannel')
+                    advertised = channel is not None and roles.get(channel) == sha
+                    # One commit can carry several proofs (a rebuilt stable promotion).
+                    # A superseded proof is only a warning when another proof of the
+                    # commit verified and the tag is not what a channel advertises.
+                    if advertised or not verified:
+                        raise error
+                    print('::warning::The ' + str(channel) + ' tag of release ' + sha[:12] + ' for ' + system
+                          + ' records a proof that the cache no longer reproduces; another proof of the commit verified', flush=True)
     phase('complete-retention')
     print('Cache retention verified for ' + str(len(records) - len(expired)) + ' of ' + str(len(records))
           + ' advertised/recent source revisions'
