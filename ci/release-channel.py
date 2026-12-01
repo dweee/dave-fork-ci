@@ -115,6 +115,43 @@ class CommandFailure(RuntimeError):
         self.category = category
 
 
+class ProofMismatch(ValueError):
+    """The cache serves a closure that differs from one recorded proof."""
+
+
+class ArchiveProofMismatch(ValueError):
+    """A retained archive preserves a different proof than the one being audited."""
+
+
+class CacheMissing(CommandFailure, ValueError):
+    """The cache serves no metadata for a required path (never fetched locally)."""
+
+    def __init__(self, message):
+        super().__init__(message, 'cache-missing-output')
+
+
+GIT_VALUE_OPTIONS = {'-c', '-C', '--git-dir', '--work-tree'}
+
+
+def command_label(args):
+    """`git fetch` or `nix path-info`: program and subcommand only, never arguments."""
+    words = [str(a) for a in args]
+    if not words:
+        return ''
+    program = Path(words[0]).name
+    rest, skip = [], False
+    for word in words[1:]:
+        if skip:
+            skip = False
+        elif program == 'git' and word in GIT_VALUE_OPTIONS:
+            skip = True
+        elif not word.startswith('-'):
+            rest.append(word)
+            break
+    label = ' '.join([program] + rest)
+    return label if re.fullmatch(r'[A-Za-z0-9_.+-]+( [a-z][a-z0-9-]*)?', label) else program[:40]
+
+
 def failure_category(diagnostic):
     patterns = [
         ('source-hash-mismatch', r'hash mismatch in fixed-output derivation'),
@@ -134,14 +171,38 @@ def failure_category(diagnostic):
     return next((name for name, pattern in patterns if re.search(pattern, diagnostic, re.I)), 'command-failed')
 
 
-def safe_detail(diagnostic):
-    # Last few Nix error lines, with credentials, URL userinfo and long output removed.
-    lines = [l.strip() for l in diagnostic.splitlines() if l.strip().startswith('error:')][-3:]
-    text = ' | '.join(lines)
+# One credential value: quoted (JSON, YAML with '' escapes, shell or env quotes,
+# also unterminated up to the end of the line) or bare, and adjacent segments such
+# as the shell's 'a'\''b'.
+SECRET_VALUE = (r"""(?:'(?:[^']|'')*(?:'|$)|"(?:[^"\\]|\\.)*(?:"|$)|\\.|[^\s'"\\&,;|}\]]+)+""")
+SECRET_WORDS = r'token|secret|passw(?:or)?d|passwd|apikey|api[_-]key|credential|private[_-]?key|access[_-]?key'
+BROAD_WORDS = SECRET_WORDS + r'|auth|signature|sig|key'
+
+
+def redact(text):
     text = re.sub(r'/nix/store/[0-9a-z]{32}-\S*', '<store-path>', text)
     text = re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
+    text = re.sub(r'(\bx-access-token:)\S+', r'\1***', text)
     text = re.sub(r'\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+', '***', text)
-    return text[:300]
+    # Authorization headers first: the generic rules below would otherwise strip
+    # the scheme word and leave the opaque token behind.
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|private-token)(["\']?\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?' + SECRET_VALUE,
+                  r'\1\2***', text)
+    # key=value, also with a quoted key and in URL query parameters.
+    text = re.sub(r'(?i)(["\']?)\b([a-z0-9_.-]*(?:' + BROAD_WORDS + r')[a-z0-9_.-]*)\1(\s*=\s*)' + SECRET_VALUE,
+                  r'\1\2\1\3***', text)
+    # key: value (JSON, YAML) for unambiguous credential names only.
+    text = re.sub(r'(?i)(["\']?)\b([a-z0-9_.-]*(?:' + SECRET_WORDS + r')[a-z0-9_.-]*)\1(\s*:\s*)' + SECRET_VALUE,
+                  r'\1\2\1\3***', text)
+    text = re.sub(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', r'\1 ***', text)
+    text = re.sub(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*', '***', text)
+    return text
+
+
+def safe_detail(diagnostic):
+    # Last few Nix/git error lines, with credentials, URL userinfo and long output removed.
+    lines = [l.strip() for l in diagnostic.splitlines() if l.strip().startswith(('error:', 'fatal:'))][-3:]
+    return ' | '.join(redact(line) for line in lines)[:300]
 
 
 # Only transport-class failures of idempotent `nix` commands are retried. Hash,
@@ -237,7 +298,10 @@ def run(*args, env=None, deadline=None):
                 category = 'transport'
             message = category + ' (exit ' + str(result.returncode) + ')'
             detail = safe_detail(diagnostic)
-            raise CommandFailure(message + (': ' + detail if detail else ''), category)
+            # Say which program failed: a bare exit status (git exits 128 for every
+            # fatal error) is otherwise undiagnosable.
+            label = command_label(args)
+            raise CommandFailure(message + (' [' + label + ']' if label else '') + (': ' + detail if detail else ''), category)
         return result.stdout.strip()
     return with_transport_retries(args, attempt) if deadline is None else attempt()
 
@@ -374,20 +438,23 @@ def remote_env(env, directory):
 def parallel_map(function, items, workers):
     """Ordered results of function over items.
 
-    The first failure to happen cancels the members not yet started and is raised
-    once the in-flight ones finish; members are never left running behind it.
+    The first failure cancels the members not yet started. Once the in-flight ones
+    finish, a failure other than CacheMissing wins over a cache miss and is raised;
+    members are never left running behind it.
     """
     if not items:
         return []
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         futures = [pool.submit(function, item) for item in items]
         done, pending = wait(futures, return_when=FIRST_EXCEPTION)
-        failed = [f for f in futures if f in done and f.exception() is not None]
-        if failed:
+        if any(f.exception() is not None for f in done):
             for future in pending:
                 future.cancel()
             wait(pending)
-            raise failed[0].exception()
+            # Judge every worker that ran, not just the first batch: a confirmed
+            # cache miss must never hide a transport or authorization failure.
+            errors = [f.exception() for f in futures if not f.cancelled() and f.exception() is not None]
+            raise next((e for e in errors if not isinstance(e, CacheMissing)), errors[0])
         return [future.result() for future in futures]
 
 
@@ -410,6 +477,7 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
             """Select one member's origin and read and verify its NAR; returns (origin, metadata, adopted)."""
             candidates = ([archived_cache] if path in archived_paths else
                           [CACHE] if path in roots else [CACHE, UPSTREAM])
+            confirmed_miss = False
             for origin in candidates:
                 selected_reader = reader
                 if origin == archived_cache:
@@ -417,14 +485,12 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                     # Only its exact historical NARs may use the original signer.
                     selected_reader = dict(reader, NIX_CONFIG=reader['NIX_CONFIG'] +
                                            '\ntrusted-public-keys = ' + KEY + ' ' + UPSTREAM_KEY + ' ' + LEGACY_KEY + '\n')
-                try:
-                    remote = info([path], selected_reader, origin)
-                except RuntimeError:
-                    if origin == UPSTREAM or path in roots:
-                        raise
+                role = 'release root' if path in roots else 'closure member'
+                entry_now = lookup_entry(path, origin, selected_reader, role)
+                if entry_now is None:
+                    confirmed_miss = True
                     continue
-                if remote.get(path) is None:
-                    continue
+                remote = {path: entry_now}
                 actual = metadata(remote[path])
                 took = False
                 if actual != entry:
@@ -444,6 +510,11 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                 # local-store fallback, source build or metadata-only success.
                 run('nix', 'store', 'verify', '--store', origin, '--sigs-needed', '1', path, env=selected_reader)
                 return origin, (actual if took else entry), took
+            if confirmed_miss:
+                # Same type as discovery, so retention applies one rule to a
+                # root that vanished between the two passes.
+                raise CacheMissing('cache-missing-output: Incomplete cache publication; a '
+                                   + ('release root' if path in roots else 'closure member') + ' is not in the cache')
             raise ValueError('Incomplete cache publication')
 
         # Every member gets exactly the same checks as before; only independent
@@ -460,7 +531,11 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
 
         def recheck(item):
             path, origin = item
-            actual = metadata(info([path], reader, origin).get(path))
+            fresh = lookup_entry(path, origin, reader, 'release root' if path in roots else 'closure member')
+            if fresh is None:
+                raise CacheMissing('cache-missing-output: a ' + ('release root' if path in roots else 'closure member')
+                                   + ' disappeared from the cache during verification')
+            actual = metadata(fresh)
             if actual != expected[path]:
                 report_metadata_difference(path, roots, origin, expected[path], actual, recheck=True)
                 raise ValueError('Publication changed during verification')
@@ -591,6 +666,74 @@ def verify_published(roots, expected, env):
     return digest({'roots': sorted(roots), 'metadata': expected})
 
 
+def narinfo_status(origin, path, env):
+    """HTTP status of a direct narinfo request, with the netrc credentials nix would use.
+
+    Nix 3.24.x reports a narinfo HTTP 403 as an absent path, so only this request
+    can tell a real miss (404) from a permission or server failure.
+    """
+    import netrc as netrc_module
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+    url = origin.rstrip('/') + '/' + path[len('/nix/store/'):][:32] + '.narinfo'
+    request = Request(url, method='GET')
+    host = urlsplit(url).hostname
+    netrc_file = env.get('NIKS3_NETRC_FILE') or os.environ.get('NIKS3_NETRC_FILE')
+    if netrc_file and host:
+        try:
+            # Exact machine entry only: never the file's `default` credentials.
+            entry = netrc_module.netrc(netrc_file).hosts.get(host)
+            auth = (entry[0], entry[1], entry[2]) if entry and entry[2] else None
+        except (OSError, netrc_module.NetrcParseError):
+            auth = None
+        if auth:
+            import base64
+            request.add_header('Authorization', 'Basic ' + base64.b64encode((auth[0] + ':' + auth[2]).encode()).decode())
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    try:
+        with build_opener(NoRedirect).open(request, timeout=30) as response:
+            return response.status
+    except HTTPError as error:
+        error.close()
+        return error.code
+    except (OSError, HTTPException) as error:
+        raise CommandFailure('transport: cache narinfo request failed (' + type(error).__name__ + ')', 'transport') from None
+
+
+def confirm_cache_miss(origin, path, env, role):
+    """CacheMissing only for an explicit 404; any other answer is a hard error."""
+    if not origin.startswith(('http://', 'https://')):
+        return  # a local archive directory: nix's answer is authoritative
+    status = narinfo_status(origin, path, env)
+    if status == 404:
+        return
+    if status in (401, 403):
+        raise CommandFailure('authorization: cache narinfo read returned HTTP ' + str(status) + ' for a ' + role, 'authorization')
+    if status >= 500 or status == 429 or status == 408:
+        raise CommandFailure('transport: cache narinfo read returned HTTP ' + str(status) + ' for a ' + role, 'transport')
+    raise CommandFailure('cache-metadata-mismatch: nix reported a ' + role + ' invalid but the cache answered HTTP '
+                         + str(status), 'cache-metadata-mismatch')
+
+
+def lookup_entry(path, origin, reader, role):
+    """Narinfo metadata for path at origin, or None for a *confirmed* miss.
+
+    Every route to "missing" goes through here: nix's thrown "not valid", a null
+    entry in the JSON (Determinate Nix 3.24.1 reports a forbidden narinfo that
+    way) and an absent key. Each must be confirmed by an explicit HTTP 404.
+    """
+    try:
+        entry = info([path], reader, origin).get(path)
+    except CommandFailure as error:
+        if error.category != 'missing-input-or-output':
+            raise
+        entry = None
+    if entry is None:
+        confirm_cache_miss(origin, path, reader, role)
+    return entry
+
+
 def remote_closure(roots, env):
     """Discover signed remote metadata without realising or building outputs."""
     expected = {}
@@ -604,18 +747,14 @@ def remote_closure(roots, env):
             if not STORE.fullmatch(path):
                 raise ValueError('Invalid remote reference')
             for origin in ([CACHE] if path in roots else [CACHE, UPSTREAM]):
-                try:
-                    entry = info([path], reader, origin).get(path)
-                except RuntimeError:
-                    if path in roots or origin == UPSTREAM:
-                        raise
-                    continue
+                entry = lookup_entry(path, origin, reader, 'release root' if path in roots else 'closure member')
                 if entry is not None:
                     expected[path] = metadata(entry)
                     pending.extend(expected[path]['references'])
                     break
             if path not in expected:
-                raise ValueError('Required cache output is missing; source builds are disabled')
+                raise CacheMissing('cache-missing-output: a ' + ('release root' if path in roots else 'closure member')
+                                   + ' is not in the cache; source builds are disabled')
     return expected
 
 
@@ -642,7 +781,7 @@ def archived_manifest(directory, rules, sha, system, record, roots):
     closure = digest({'roots': sorted(roots), 'metadata': expected})
     proof = digest({'commit': sha, 'policy': digest(rules), 'system': system, 'closure': closure})
     if proof != record['proofs'].get(system):
-        raise ValueError('Retained archive differs from original build proof')
+        raise ArchiveProofMismatch('Retained archive differs from original build proof')
     paths = value.get('archivedPaths')
     if (not isinstance(paths, list) or not paths or any(not isinstance(p, str) for p in paths)
             or len(paths) != len(set(paths))
@@ -752,7 +891,13 @@ def audit(rules, sha, system, record, env, flake=None, expression=None):
         raise ValueError('Release source/policy differs from immutable proof')
     phase('evaluate-retained-roots')
     roots = evaluated_roots(rules, system, flake, expression, env)
-    archive = retained_archive(rules, sha, system, record, roots, env)
+    try:
+        archive = retained_archive(rules, sha, system, record, roots, env)
+    except ArchiveProofMismatch:
+        # The archive preserves another tag's proof of this commit. It is extra
+        # evidence, not a gate: verify this proof against the live cache instead.
+        print('Retained archive does not match this tag\'s proof; verifying the live cache', flush=True)
+        archive = None
     phase('discover-retained-closure')
     expected = archive[0] if archive else remote_closure(roots, env)
     phase('verify-retained-cache')
@@ -769,9 +914,40 @@ def audit(rules, sha, system, record, env, flake=None, expression=None):
             'expectedProof': recorded if isinstance(recorded, str) and re.fullmatch(r'[a-f0-9]{64}', recorded) else 'invalid',
             'actualProof': proof,
         }, sort_keys=True), flush=True)
-        raise ValueError('Cached closure differs from the original build proof')
+        raise ProofMismatch('Cached closure differs from the original build proof')
     print('Verified exact cached release outputs without source builds for ' + system)
     return {'commit': sha, 'system': system, 'policy': digest(rules), 'proof': proof, 'roots': roots}
+
+
+def record_variants(record):
+    """The immutable tag records behind one commit (one per tested/stable tag)."""
+    return record.get('variants') or [record]
+
+
+def merge_records(first, second):
+    """Combine the tested and stable tags of one commit; reading never fails.
+
+    Stable promotion can rebuild a commit and publish a different proof than the
+    tested tag, so distinct proofs are legitimate. Every tag record is kept under
+    `variants`; `proofs` and `retention` are the per-system union (first tag wins
+    a conflict) so any manifest keeps the release pinned.
+    """
+    variants = []
+    for record in record_variants(first) + record_variants(second):
+        if record not in variants:
+            variants.append(record)
+    merged = dict(first)
+    for key in ('retention', 'proofs'):
+        values = {}
+        for record in variants:
+            for system, value in (record.get(key) or {}).items():
+                values.setdefault(system, value)
+        if values:
+            merged[key] = values
+    for key, value in second.items():
+        merged.setdefault(key, value)
+    merged['variants'] = variants
+    return merged
 
 
 def release_ledger(rules):
@@ -811,7 +987,8 @@ def release_ledger(rules):
                 raise ValueError('Immutable release tag points at the wrong revision')
             raw = run(*git, 'cat-file', 'tag', name)
             record = json.loads(raw.split('\n\n', 1)[1])
-            result[sha] = record
+            record['tagChannel'] = name.split('/')[-1].split('-')[0]
+            result[sha] = merge_records(result[sha], record) if sha in result else record
         if any(sha not in result for sha in roles.values()):
             raise ValueError('Advertised channel has no immutable release tag')
         return result, roles
@@ -852,7 +1029,13 @@ def retention_pins(rules, system, records, roles):
     """Role pin name -> recorded manifest; releases from before manifests are skipped."""
     pins = {}
     for role, sha in sorted(roles.items()):
-        manifest = (records.get(sha, {}).get('retention') or {}).get(system)
+        record = records.get(sha, {})
+        channel = role.split('-recent-')[0]
+        own = [v for v in record_variants(record) if v.get('tagChannel') == channel]
+        manifest = next((m for m in ((v.get('retention') or {}).get(system) for v in own) if m is not None), None)
+        if manifest is None:
+            # Another tag of the same commit may carry the manifest: still pinned.
+            manifest = (record.get('retention') or {}).get(system)
         if manifest is None:
             print('Release for retention role ' + role + ' predates retention manifests; '
                   'Niks3 keeps it only for its push-age window', flush=True)
@@ -886,9 +1069,10 @@ def retain(system):
     phase('inspect-retention-policy')
     rules = policy()
     phase('read-release-ledgers')
-    records = release_refs(rules)
+    records, roles = release_ledger(rules)
     env = {k:v for k,v in os.environ.items() if k not in {'CHANNEL_TOKEN','SOURCE_TOKEN','GITHUB_TOKEN','GH_TOKEN'}}
-    for sha, record in records.items():
+    expired = []
+    for sha, record in sorted(records.items()):
         # Read-only source credential is confined to Git fetch. Historical
         # helper programs are never executed; Nix only evaluates their flake.
         with tempfile.TemporaryDirectory(prefix='retained-source-') as directory:
@@ -908,9 +1092,48 @@ def retain(system):
                 run('git', '-C', tree, 'submodule', 'update', '--init', '--recursive', env=reader)
                 flake += '&submodules=1'
             if system in historical['targets']:
-                audit(historical, sha, system, record, env, flake=flake)
+                # Every proof of the commit is audited; nothing short-circuits the
+                # others. Any other error is a hard failure and propagates at once.
+                verified, mismatched, missing = 0, [], []
+                for variant in record_variants(record):
+                    try:
+                        audit(historical, sha, system, variant, env, flake=flake)
+                        verified += 1
+                    except ProofMismatch as error:
+                        mismatched.append((variant, error))
+                    except CacheMissing as error:
+                        missing.append(error)
+                for variant, error in mismatched:
+                    channel = variant.get('tagChannel')
+                    advertised = channel is not None and roles.get(channel) == sha
+                    # One commit can carry several proofs (a rebuilt stable promotion).
+                    # A superseded proof is only a warning when another proof of the
+                    # commit verified and the tag is not what a channel advertises.
+                    if advertised or not verified:
+                        raise error
+                    print('::warning::The ' + str(channel) + ' tag of release ' + sha[:12] + ' for ' + system
+                          + ' records a proof that the cache no longer reproduces; another proof of the commit verified', flush=True)
+                if missing:
+                    error = missing[0]
+                    held = sorted(role for role, role_sha in roles.items() if role_sha == sha)
+                    names = ', '.join(held)
+                    # A channel head (tested, stable or any non-recent role) is what
+                    # consumers resolve today: its closure must exist whether or not a
+                    # manifest pins it. Only extra recent releases may have expired.
+                    advertised = [role for role in held if '-recent-' not in role]
+                    if advertised or (record.get('retention') or {}).get(system):
+                        kind = 'advertised ' + ', '.join(advertised) if advertised else 'pinned ' + names
+                        raise CacheMissing(str(error) + ' (' + kind + ' release ' + sha[:12] + ')') from None
+                    # A non-advertised release recorded before retention manifests existed is not pinned
+                    # and Niks3 collects it after its push-age window. The cache is the
+                    # only source (builds are disabled), so it cannot be recovered here.
+                    expired.append(sha)
+                    print('::warning::Unpinned ' + names + ' release ' + sha[:12] + ' for ' + system
+                          + ' is no longer in the cache: ' + str(error), flush=True)
     phase('complete-retention')
-    print('Cache retention verified for ' + str(len(records)) + ' advertised/recent source revisions')
+    print('Cache retention verified for ' + str(len(records) - len(expired)) + ' of ' + str(len(records))
+          + ' advertised/recent source revisions'
+          + ('; ' + str(len(expired)) + ' unpinned pre-manifest release(s) had already expired' if expired else ''))
 
 
 def source():
