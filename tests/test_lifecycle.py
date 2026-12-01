@@ -2,6 +2,7 @@
 from functools import partial
 import http.server
 import json
+import os
 from pathlib import Path
 import subprocess
 import threading
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import test_fork_ci as fixtures
 import fork_ci as ci
+import sync_report
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -49,6 +51,8 @@ class LifecycleTests(fixtures.MergeTests):
             subprocess.run(['git', '--git-dir', str(self.fork), 'update-server-info'], check=True)
 
         def local_pull(method, endpoint, payload=None):
+            if method == 'GET' and '/issues?' in endpoint:
+                return []
             if method == 'GET' and '/pulls?' in endpoint:
                 return []
             if method == 'POST' and endpoint.endswith('/pulls'):
@@ -86,6 +90,43 @@ class LifecycleTests(fixtures.MergeTests):
         ci.promote(SimpleNamespace(repository='example/fork', target='main',
                    work=Path(self.tmp.name) / 'promote', base=outputs['base'], candidate=outputs['candidate']))
         self.assertEqual(self.prepare('second'), {'changed': 'false'})
+
+    def failed_issue(self, fingerprint, run='111'):
+        marker = {'version': 1, 'fingerprint': fingerprint, 'first_seen': '2026-11-26T00:00:00Z',
+                  'last_run': run, 'attempts': 3}
+        return [{'number': 7, 'body': sync_report.encode_marker(marker) + '\nbody', 'labels': []}]
+
+    def test_unchanged_inputs_since_a_failed_attempt_skip_merge_and_build(self):
+        first = self.prepare('first')
+        issues = self.failed_issue(first['fingerprint'])
+        def forge(method, endpoint, payload=None):
+            self.assertEqual(method, 'GET')
+            return issues
+        with patch.object(ci, 'github_call', side_effect=forge), \
+                patch.object(ci, 'merge_candidate', side_effect=AssertionError('must not merge')), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
+            skipped = self.prepare('second')
+        self.assertEqual(skipped['changed'], 'false')
+        self.assertEqual(skipped['unchanged']['run'], '111')
+        self.assertEqual(skipped['fingerprint'], first['fingerprint'])
+
+    def test_manual_runs_and_changed_heads_retry_normally(self):
+        first = self.prepare('first')
+        issues = self.failed_issue(first['fingerprint'])
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: issues), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch'}):
+            self.assertEqual(self.prepare('manual')['changed'], 'true')
+        issues = self.failed_issue('0' * 64)
+        with patch.object(ci, 'github_call', side_effect=lambda *a, **k: issues), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
+            self.assertEqual(self.prepare('changed')['changed'], 'true')
+
+    def test_unreadable_issues_never_stop_a_sync(self):
+        def forge(*args, **kwargs):
+            raise ci.Blocked('GitHub API call failed with status 403')
+        with patch.object(ci, 'github_call', side_effect=forge), \
+                patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule'}):
+            self.assertEqual(self.prepare('denied')['changed'], 'true')
 
     def test_filtered_history_promotes_without_reintroducing_upstream_artifacts(self):
         ci.git(self.repo, 'checkout', '--detach', self.base)
