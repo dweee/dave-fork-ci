@@ -1092,15 +1092,29 @@ def retain(system):
                 run('git', '-C', tree, 'submodule', 'update', '--init', '--recursive', env=reader)
                 flake += '&submodules=1'
             if system in historical['targets']:
-                verified, mismatched = 0, []
-                try:
-                    for variant in record_variants(record):
-                        try:
-                            audit(historical, sha, system, variant, env, flake=flake)
-                            verified += 1
-                        except ProofMismatch as error:
-                            mismatched.append((variant, error))
-                except CacheMissing as error:
+                # Every proof of the commit is audited; nothing short-circuits the
+                # others. Any other error is a hard failure and propagates at once.
+                verified, mismatched, missing = 0, [], []
+                for variant in record_variants(record):
+                    try:
+                        audit(historical, sha, system, variant, env, flake=flake)
+                        verified += 1
+                    except ProofMismatch as error:
+                        mismatched.append((variant, error))
+                    except CacheMissing as error:
+                        missing.append(error)
+                for variant, error in mismatched:
+                    channel = variant.get('tagChannel')
+                    advertised = channel is not None and roles.get(channel) == sha
+                    # One commit can carry several proofs (a rebuilt stable promotion).
+                    # A superseded proof is only a warning when another proof of the
+                    # commit verified and the tag is not what a channel advertises.
+                    if advertised or not verified:
+                        raise error
+                    print('::warning::The ' + str(channel) + ' tag of release ' + sha[:12] + ' for ' + system
+                          + ' records a proof that the cache no longer reproduces; another proof of the commit verified', flush=True)
+                if missing:
+                    error = missing[0]
                     held = sorted(role for role, role_sha in roles.items() if role_sha == sha)
                     names = ', '.join(held)
                     # A channel head (tested, stable or any non-recent role) is what
@@ -1116,17 +1130,6 @@ def retain(system):
                     expired.append(sha)
                     print('::warning::Unpinned ' + names + ' release ' + sha[:12] + ' for ' + system
                           + ' is no longer in the cache: ' + str(error), flush=True)
-                    continue
-                for variant, error in mismatched:
-                    channel = variant.get('tagChannel')
-                    advertised = channel is not None and roles.get(channel) == sha
-                    # One commit can carry several proofs (a rebuilt stable promotion).
-                    # A superseded proof is only a warning when another proof of the
-                    # commit verified and the tag is not what a channel advertises.
-                    if advertised or not verified:
-                        raise error
-                    print('::warning::The ' + str(channel) + ' tag of release ' + sha[:12] + ' for ' + system
-                          + ' records a proof that the cache no longer reproduces; another proof of the commit verified', flush=True)
     phase('complete-retention')
     print('Cache retention verified for ' + str(len(records) - len(expired)) + ' of ' + str(len(records))
           + ' advertised/recent source revisions'

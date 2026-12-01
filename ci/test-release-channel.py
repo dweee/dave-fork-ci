@@ -919,6 +919,29 @@ class ConflictingProofsOnOneCommit(unittest.TestCase):
         with self.assertRaises(c.ProofMismatch):
             self.retain(['stable-recent-1'], {t: c.ProofMismatch('x') for t in ('tested', 'stable')})
 
+    def test_a_missing_live_closure_for_one_proof_does_not_skip_the_other_proof(self):
+        miss = c.CacheMissing('cache-missing-output: a release root is not in the cache')
+        # stable: live 404; tested: archive proof that does not reproduce -> nothing verified
+        with self.assertRaises(c.ProofMismatch):
+            self.retain(['stable-recent-1'], {'stable': miss, 'tested': c.ProofMismatch('differs')})
+        self.assertEqual(len(self.checked), 2)
+        self.assertNotIn('::warning::Unpinned', self.output)
+        # tested verifies (for example from its archive): the miss is only a warning
+        self.retain(['stable-recent-1'], {'stable': miss})
+        self.assertEqual(len(self.checked), 2)
+        self.assertIn('::warning::Unpinned', self.output)
+
+    def test_a_hard_error_on_one_proof_fails_the_release(self):
+        with self.assertRaises(c.CommandFailure) as raised:
+            self.retain(['stable-recent-1'], {'tested': c.CommandFailure('transport (exit 1)', 'transport'),
+                                              'stable': c.CacheMissing('cache-missing-output: x')})
+        self.assertEqual(raised.exception.category, 'transport')
+
+    def test_a_miss_on_an_advertised_commit_still_fails_after_all_proofs_are_checked(self):
+        with self.assertRaises(c.CacheMissing):
+            self.retain(['stable'], {'stable': c.CacheMissing('cache-missing-output: x')})
+        self.assertEqual(len(self.checked), 2)
+
     def test_missing_closure_rules_apply_once_to_the_commit(self):
         miss = c.CacheMissing('cache-missing-output: a release root is not in the cache')
         self.retain(['stable-recent-1'], {'tested': miss})
