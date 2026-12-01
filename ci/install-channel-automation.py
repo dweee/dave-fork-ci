@@ -95,7 +95,8 @@ def updates_cron(repository):
 
 
 UNACQUIRED_RETRY = '''set -euo pipefail
-jobs=$(gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest" --jq '.jobs[]' | jq -s .)
+run="repos/$REPOSITORY/actions/runs/$RUN_ID"
+jobs=$(gh api --paginate "$run/attempts/1/jobs?per_page=100" --jq '.jobs[]' | jq -s .)
 # GitHub reports a job that never got a hosted runner as cancelled (or failed) with no steps.
 unacquired='[]'
 for id in $(jq -r '.[] | select((.conclusion == "failure" or .conclusion == "cancelled") and (.steps | length) == 0) | .id' <<< "$jobs"); do
@@ -104,10 +105,19 @@ for id in $(jq -r '.[] | select((.conclusion == "failure" or .conclusion == "can
   fi
 done
 count=$(jq length <<< "$unacquired")
-real=$(jq --argjson ids "$unacquired" '[.[] | select(.conclusion == "failure" and (.id | IN($ids[]) | not))] | length' <<< "$jobs")
-echo "never acquired a runner: $count; other failed jobs: $real"
-# Only an infrastructure-only failure is retried; any real failure stays red.
-if [ "$count" -gt 0 ] && [ "$real" -eq 0 ]; then
+other=$(jq --argjson ids "$unacquired" '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | select(.id | IN($ids[]) | not)] | length' <<< "$jobs")
+echo "never acquired a runner: $count; other unsuccessful jobs: $other"
+if [ "$count" -eq 0 ] || [ "$other" -gt 0 ]; then
+  exit 0
+fi
+# A delayed completion event can arrive after somebody has already retried.
+attempt=$(gh api "$run" --jq '.run_attempt')
+if [ "$attempt" != 1 ]; then
+  exit 0
+fi
+if [ "$count" -eq 1 ]; then
+  gh run rerun --job "$(jq -r '.[0]' <<< "$unacquired")" --repo "$REPOSITORY"
+else
   gh run rerun "$RUN_ID" --repo "$REPOSITORY" --failed
 fi
 '''
@@ -136,7 +146,8 @@ def install_unacquired_retry(root, workflow_dir, write):
         'on': {'workflow_run': {'workflows': sorted(set(names)), 'types': ['completed']}},
         'permissions': {'actions': 'write'},
         'jobs': {'retry': {
-            'if': expr("github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1 && "
+            'if': expr("(github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && "
+                       "github.event.workflow_run.run_attempt == 1 && "
                        "github.event.workflow_run.repository.full_name == github.repository"),
             'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
             'steps': [{'name': 'Rerun only runner-acquisition failures',
