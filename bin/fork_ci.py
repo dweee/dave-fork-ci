@@ -399,8 +399,8 @@ def failed_before(args, digest):
     try:
         return sync_report.unchanged_attempt(github_call, args.repository, digest,
                                              os.environ.get('GITHUB_EVENT_NAME', ''))
-    except Blocked:
-        # Reading issues is an optimization; never let it stop a sync.
+    except Exception:
+        # Reading issues is an optimization; a denied read or a malformed marker never stops a sync.
         return None
 
 

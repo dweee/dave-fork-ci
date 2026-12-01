@@ -24,6 +24,8 @@ MAX_LINES = 40
 MAX_LINE = 300
 MAX_CHARS = 4000
 MAX_PATHS = 20
+REDACT_WINDOW = 20000
+SKEW = datetime.timedelta(minutes=5)
 # The only failing steps a build job may claim. Anything else is ignored.
 BUILD_STEPS = {'scan': 'Incoming history secret scan', 'build': 'Package build and fork checks'}
 OK_RESULTS = {'success', 'skipped'}
@@ -34,6 +36,21 @@ INFRA = re.compile(r'(?i)unable to download|connection (?:reset|refused|timed ou
                    r'could not resolve|temporary failure|no space left|http error|http/[12][.0-9]* 5\d\d|'
                    r'rate limit|cannot connect|substituter|disk quota|runner.*(?:lost|shutdown)|'
                    r'the operation was canceled|broken pipe|tls|ssl')
+# Positive evidence of a deterministic compile, test or scan failure. Output that is empty,
+# unrecognised, or outside the bounded tail is never treated as deterministic.
+EVIDENCE = {
+    'build': re.compile(r'error\[E\d{4}\]|could not compile|Compilation failed|test result: FAILED|panicked at|'
+                        r'error TS\d{4}|\.\w+:\d+:\d+: (?:fatal )?error:|^\s*AssertionError\b', re.M),
+    'scan': re.compile(r'leaks found: [1-9]'),
+}
+
+
+def deterministic_failure(kind, lines):
+    text = '\n'.join(lines)
+    pattern = EVIDENCE.get(kind)
+    return bool(pattern and pattern.search(text) and not INFRA.search(text))
+
+
 JOBS = ('prepare', 'build', 'cache', 'gate', 'promote')
 
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])')
@@ -47,7 +64,7 @@ SECRETS = [
     re.compile(r'(?i)(x-access-token:)[^\s@]+'),
     re.compile(r'(?i)(authorization[ \t]*[:=][ \t]*)\S+(?:[ \t]+\S+)?'),
     # key/value forms: env, YAML, and JSON with a quoted key and a quoted (possibly spaced) value
-    re.compile(r'''(?i)(["']?[A-Za-z0-9_.-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential|auth|signature|key)[A-Za-z0-9_.-]{0,40}["']?\s*[:=]\s*)(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;&}\]]+)'''),
+    re.compile(r'''(?i)(["']?[A-Za-z0-9_.-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential|auth|signature|key)[A-Za-z0-9_.-]{0,40}["']?\s*[:=]\s*)(?:\[redacted\]|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\n]|'')*'?|[^\s,;&}\]]+)'''),
     # secrets carried in URL query strings
     re.compile(r'''(?i)([?&;][A-Za-z0-9_.%-]{0,40}(?:token|key|secret|sig|signature|auth|passw(?:or)?d|credential|code|jwt)[A-Za-z0-9_.%-]{0,40}=)[^&\s#"']+'''),
     re.compile(r'(?i)(://[^/\s:@]+:)[^/\s@]+(?=@)'),
@@ -83,8 +100,9 @@ def sanitize_lines(value, secrets=(), max_lines=MAX_LINES, max_chars=MAX_CHARS, 
     """Bounded, sanitized list of non-empty lines from text or a list of lines."""
     lines = value.splitlines() if isinstance(value, str) else [str(v) for v in value]
     # Strip secrets before dropping blanks: a private key spans several lines.
-    # Bound each line before the regexes run so hostile output cannot make redaction slow.
-    lines = redact('\n'.join(l[:2000] for l in lines), secrets).split('\n') if lines else []
+    # Redact first, over a generous bounded window per line, and only then shorten for display.
+    # A quoted value that is unterminated inside the window is redacted to the end of the line.
+    lines = redact('\n'.join(l[:REDACT_WINDOW] for l in lines), secrets).split('\n') if lines else []
     lines = [sanitize_line(line, secrets) for line in lines]
     lines = [line for line in lines if line.strip()]
     lines = lines[-max_lines:] if keep == 'tail' else lines[:max_lines]
@@ -147,7 +165,15 @@ REQUIRED = {'version', 'fingerprint', 'attempts', 'first_seen', 'last_checked', 
 OPTIONAL = {'base', 'upstream', 'last_run'}
 
 
-def valid_marker(data):
+def plausible_stamp(value, stamp=None):
+    """A real calendar time that is not in the future (small clock skew allowed)."""
+    try:
+        return parse_stamp(value) <= parse_stamp(stamp or now()) + SKEW
+    except ValueError:
+        return False
+
+
+def valid_marker(data, stamp=None):
     """The marker exactly as this module writes it, or None. Nothing else is trusted."""
     if not isinstance(data, dict) or not REQUIRED <= set(data) <= REQUIRED | OPTIONAL:
         return None
@@ -157,7 +183,8 @@ def valid_marker(data):
     ok = (data['version'] == 1 and type(data['deterministic']) is bool
           and type(attempts) is int and 1 <= attempts <= 1000000
           and (data['fingerprint'] == '' or text('fingerprint', re.compile(r'[0-9a-f]{64}')))
-          and all(text(k, STAMP) for k in ('first_seen', 'last_checked', 'last_attempt_at'))
+          and all(text(k, STAMP) and plausible_stamp(data[k], stamp)
+                  for k in ('first_seen', 'last_checked', 'last_attempt_at'))
           and (data.get('base', '') == '' or text('base', SHA))
           and (data.get('last_run', '') == '' or text('last_run', re.compile(r'\d{1,20}')))
           and isinstance(upstream, dict) and set(upstream) <= {'branch', 'release'}
@@ -169,7 +196,7 @@ def trusted_author(env=None):
     return (env if env is not None else os.environ).get('FORK_CI_ISSUE_AUTHOR') or DEFAULT_AUTHOR
 
 
-def find_issue(call, repository, author=None):
+def find_issue(call, repository, author=None, stamp=None):
     """Oldest open issue we wrote: right label, authored by the workflow identity, valid marker.
 
     Issue bodies are editable by anyone who can edit issues, so an issue from any other
@@ -180,7 +207,7 @@ def find_issue(call, repository, author=None):
                          and isinstance(i.get('user'), dict) and i['user'].get('login') == author
                          and isinstance(i.get('number'), int)),
                         key=lambda i: i['number']):
-        marker = valid_marker(decode_marker(issue.get('body')))
+        marker = valid_marker(decode_marker(issue.get('body')), stamp)
         if marker is not None:
             return issue, marker
     return None, None
@@ -190,6 +217,28 @@ def parse_stamp(value):
     return datetime.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
 
 
+EDITOR_QUERY = ('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)'
+                '{issue(number:$number){lastEditedAt editor{login}}}}')
+
+
+def body_edit_verified(call, repository, number, author=None):
+    """True only if GraphQL shows the issue never edited, or last edited by the trusted author."""
+    author = author or trusted_author()
+    owner, name = repository.split('/', 1)
+    try:
+        answer = call('POST', 'graphql', {'query': EDITOR_QUERY,
+                                          'variables': {'owner': owner, 'name': name, 'number': number}})
+        if not isinstance(answer, dict) or answer.get('errors'):
+            return False
+        issue = answer['data']['repository']['issue']
+        edited, editor = issue['lastEditedAt'], issue['editor']
+    except Exception:
+        return False
+    if editor is None:
+        return edited is None
+    return isinstance(editor, dict) and editor.get('login') == author
+
+
 def unchanged_attempt(call, repository, digest, event, stamp=None):
     """The marker when this exact attempt already failed deterministically and recently.
 
@@ -197,10 +246,14 @@ def unchanged_attempt(call, repository, digest, event, stamp=None):
     older than RETRY_AFTER all retry."""
     if event == 'workflow_dispatch' or not digest:
         return None
-    issue, marker = find_issue(call, repository)
+    issue, marker = find_issue(call, repository, stamp=stamp)
     if not issue or marker['fingerprint'] != digest or not marker['deterministic']:
         return None
     if parse_stamp(stamp or now()) - parse_stamp(marker['last_attempt_at']) >= RETRY_AFTER:
+        return None
+    # Bot authorship does not show who last edited the body (moderators can edit it).
+    # Honour the skip only when the body is provably untouched or last edited by the bot.
+    if not body_edit_verified(call, repository, issue['number']):
         return None
     return marker
 
@@ -267,7 +320,7 @@ def clean_failure(raw, secrets=()):
 def upsert_failure(call, repository, ctx, failures, run_url, stamp=None):
     """Create or update the single issue. A new failure signature adds one short comment."""
     stamp = stamp or now()
-    issue, old = find_issue(call, repository)
+    issue, old = find_issue(call, repository, stamp=stamp)
     old = old or {}
     marker = {'version': 1, 'fingerprint': ctx.get('fingerprint') or '', 'base': ctx.get('base') or '',
               'upstream': ctx.get('upstream') or {}, 'first_seen': old.get('first_seen') or stamp,
@@ -292,7 +345,7 @@ def upsert_failure(call, repository, ctx, failures, run_url, stamp=None):
 
 def touch_checked(call, repository, run_url, stamp=None):
     """Unchanged since the failed attempt: refresh the last-checked time and post nothing."""
-    issue, marker = find_issue(call, repository)
+    issue, marker = find_issue(call, repository, stamp=stamp)
     if not issue:
         return
     marker['last_checked'] = stamp or now()
@@ -303,8 +356,8 @@ def touch_checked(call, repository, run_url, stamp=None):
     call('PATCH', 'repos/' + repository + '/issues/' + str(issue['number']), {'body': body})
 
 
-def close_resolved(call, repository, run_url, ctx):
-    issue, marker = find_issue(call, repository)
+def close_resolved(call, repository, run_url, ctx, stamp=None):
+    issue, marker = find_issue(call, repository, stamp=stamp)
     if not issue:
         return
     where = ''
@@ -373,9 +426,9 @@ def build_failures(directory, secrets=()):
         record = clean_failure({'step': BUILD_STEPS[raw['step']] + (' (' + system + ')' if system else ''),
                                 'message': 'The step failed on the candidate merge; the end of its output follows.',
                                 'lines': raw.get('lines') or []}, secrets)
-        # Decided here from the sanitized output, never taken from the artifact: a compile,
-        # test or scan failure is deterministic unless the output shows an infrastructure fault.
-        record['deterministic'] = not INFRA.search('\n'.join(record['lines']))
+        # Decided here from the sanitized output, never taken from the artifact, and only with
+        # positive evidence of a compile, test or scan failure and no infrastructure fault.
+        record['deterministic'] = deterministic_failure(raw['step'], record['lines'])
         out.append(record)
     return out
 
@@ -404,7 +457,7 @@ def report(call, env, stamp=None):
     failures, actionable = collect_failures(needs, env.get('FAILURE_DIR'), secrets)
     if not failures:
         if all(r in OK_RESULTS for r in results.values()):
-            close_resolved(call, repository, run_url, ctx)
+            close_resolved(call, repository, run_url, ctx, stamp)
         return
     # Failures carry the revisions they saw even when prepare never produced outputs.
     raw = parse_json(outputs.get('failure')) or {}

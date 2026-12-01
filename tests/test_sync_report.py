@@ -22,10 +22,14 @@ class FakeForge:
     """Just enough of the issues API, with a log of every call."""
     def __init__(self):
         self.issues, self.comments, self.labels, self.calls = {}, [], [], []
+        # What GraphQL reports about the last edit of the issue body: never edited by default.
+        self.last_edit = {'lastEditedAt': None, 'editor': None}
 
     def __call__(self, method, endpoint, payload=None):
         self.calls.append((method, endpoint))
         prefix = 'repos/' + REPO
+        if method == 'POST' and endpoint == 'graphql':
+            return {'data': {'repository': {'issue': dict(self.last_edit)}}}
         if method == 'GET' and endpoint.startswith(prefix + '/issues?'):
             return [dict(i, number=n) for n, i in sorted(self.issues.items()) if i['state'] == 'open']
         if method == 'POST' and endpoint == prefix + '/labels':
@@ -46,7 +50,7 @@ class FakeForge:
 
     @property
     def writes(self):
-        return [c for c in self.calls if c[0] != 'GET']
+        return [c for c in self.calls if c[0] != 'GET' and c[1] != 'graphql']
 
     def open_issues(self):
         return [i for i in self.issues.values() if i['state'] == 'open']
@@ -455,12 +459,35 @@ class RetryPolicyTests(unittest.TestCase):
                               'FAILURE_DIR': directory}, STAMP)
         return sr.decode_marker(forge.open_issues()[0]['body'])
 
-    def test_build_failures_are_deterministic_unless_the_output_shows_infrastructure(self):
-        self.assertTrue(self.run_build(['error: builder for foo failed with exit code 1'])['deterministic'])
-        for line in ['error: unable to download https://cache/x: Connection timed out',
-                     'fatal: No space left on device', 'error: HTTP error 503']:
-            with self.subTest(line=line):
-                self.assertFalse(self.run_build([line])['deterministic'])
+    def test_build_failures_need_positive_evidence_to_be_deterministic(self):
+        positive = [['error[E0308]: mismatched types'], ['error: could not compile `foo` due to 2 previous errors'],
+                    ['test result: FAILED. 3 passed; 1 failed'], ["thread 'x' panicked at src/lib.rs:3"],
+                    ['FAILURE: Build failed with an exception.', 'Execution failed: Compilation failed; see output'],
+                    ['src/a.c:10:5: error: expected identifier'],
+                    ['error: builder for foo.drv failed with exit code 1', 'error[E0425]: cannot find value']]
+        for lines in positive:
+            with self.subTest(lines=lines):
+                self.assertTrue(self.run_build(lines)['deterministic'])
+
+    def test_empty_unrecognised_or_infrastructure_output_is_never_deterministic(self):
+        quiet = [[], ['error: builder for foo.drv failed with exit code 1'], ['something went wrong'],
+                 ['error[E0308]: mismatched types', 'error: unable to download https://cache/x'],
+                 ['could not compile foo', 'Connection timed out'],
+                 ['error: HTTP error 503'], ['fatal: No space left on device']]
+        for lines in quiet:
+            with self.subTest(lines=lines):
+                self.assertFalse(self.run_build(lines)['deterministic'])
+
+    def test_a_timeout_pushed_out_of_the_tail_does_not_make_the_failure_deterministic(self):
+        # The timeout and the earlier compiler error both fall outside the bounded tail.
+        lines = ['error[E0308]: mismatched types', 'Connection timed out'] + ['cleanup %d' % i for i in range(200)]
+        self.assertFalse(self.run_build(lines)['deterministic'])
+
+    def test_scan_failures_need_a_reported_leak(self):
+        self.assertTrue(sr.deterministic_failure('scan', ['WRN leaks found: 2']))
+        self.assertFalse(sr.deterministic_failure('scan', []))
+        self.assertFalse(sr.deterministic_failure('scan', ['error: could not run gitleaks']))
+        self.assertFalse(sr.deterministic_failure('unknown', ['error[E0308]']))
 
     def test_cache_gate_and_missing_excerpts_are_never_skipped(self):
         forge = FakeForge()
@@ -476,6 +503,96 @@ class RetryPolicyTests(unittest.TestCase):
             sr.report(forge, {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '9', 'NEEDS_JSON': needs(
                 prepare={'result': 'failure', 'outputs': {'failure': json.dumps(failure)}})}, STAMP)
             self.assertEqual(sr.decode_marker(forge.open_issues()[0]['body'])['deterministic'], expected)
+
+
+class RedactionWindowTests(unittest.TestCase):
+    def test_unterminated_quoted_secret_is_redacted_to_the_end_of_the_line(self):
+        value = ' '.join('word%d' % i for i in range(600))  # far past 300 characters, with spaces
+        for line in ['{"password": "' + value, '{"client_secret": "' + value + '\nnext line']:
+            out = '\n'.join(sr.sanitize_lines(line))
+            with self.subTest(line=line[:30]):
+                self.assertNotIn('word0', out)
+                self.assertNotIn('word1 ', out)
+                self.assertNotIn('word599', out)
+
+    def test_a_long_terminated_quoted_secret_is_fully_redacted(self):
+        value = ' '.join('part%d' % i for i in range(1000))  # longer than the old 2000-character cut
+        out = '\n'.join(sr.sanitize_lines('{"password": "' + value + '", "ok": 1}'))
+        self.assertNotIn('part', out)
+
+    def test_yaml_doubled_apostrophes_do_not_leak_the_suffix(self):
+        for line in ["password: 'it''s a secret value' # c", "api_key: 'a''b''c d'", "token: 'x'''"]:
+            out = '\n'.join(sr.sanitize_lines(line))
+            with self.subTest(line=line):
+                for leaked in ['secret value', 's a', "b''c", 'c d']:
+                    self.assertNotIn(leaked, out)
+                self.assertIn(sr.REDACTED, out)
+
+    def test_only_the_displayed_line_is_shortened_after_redaction(self):
+        lines = sr.sanitize_lines('"password": "' + 'z' * 5000 + '"')
+        self.assertEqual(lines, ['"password": [redacted]'])
+
+
+class MarkerFreshnessAndEditorTests(unittest.TestCase):
+    def setUp(self):
+        self.forge = FakeForge()
+        sr.upsert_failure(self.forge, REPO, CTX, FAILURE, 'https://run/100', '2026-12-01T06:00:00Z')
+        self.now = '2026-12-01T07:00:00Z'
+
+    def marker(self, **changes):
+        return dict(sr.decode_marker(self.forge.issues[1]['body']), **changes)
+
+    def skip(self):
+        return sr.unchanged_attempt(self.forge, REPO, F1, 'schedule', self.now)
+
+    def test_invalid_calendar_and_future_timestamps_are_rejected(self):
+        good = self.marker()
+        for key in ('first_seen', 'last_checked', 'last_attempt_at'):
+            for bad in ['2026-13-45T25:61:61Z', '2026-02-30T00:00:00Z', '2099-01-01T00:00:00Z', '2026-12-01T07:06:00Z']:
+                with self.subTest(key=key, bad=bad):
+                    self.assertIsNone(sr.valid_marker(dict(good, **{key: bad}), self.now))
+        self.assertIsNotNone(sr.valid_marker(dict(good, last_checked='2026-12-01T07:04:00Z'), self.now))
+
+    def test_a_malformed_or_future_marker_means_no_marker_not_an_error_or_a_longer_skip(self):
+        for bad in ['2026-13-45T25:61:61Z', '2099-01-01T00:00:00Z']:
+            self.forge.issues[1]['body'] = sr.encode_marker(self.marker(last_attempt_at=bad))
+            self.assertIsNone(self.skip())
+            self.assertEqual(sr.find_issue(self.forge, REPO, stamp=self.now), (None, None))
+
+    def test_skip_needs_an_untouched_body_or_the_bot_as_last_editor(self):
+        self.assertIsNotNone(self.skip())
+        self.forge.last_edit = {'lastEditedAt': '2026-12-01T06:30:00Z', 'editor': {'login': sr.DEFAULT_AUTHOR}}
+        self.assertIsNotNone(self.skip())
+        for edit in [{'lastEditedAt': '2026-12-01T06:30:00Z', 'editor': {'login': 'moderator'}},
+                     {'lastEditedAt': '2026-12-01T06:30:00Z', 'editor': None},
+                     {'lastEditedAt': None, 'editor': {'login': 'moderator'}}]:
+            with self.subTest(edit=edit):
+                self.forge.last_edit = edit
+                self.assertIsNone(self.skip())
+
+    def test_an_unverifiable_editor_means_no_skip_but_updates_and_closing_still_work(self):
+        answers = {'errors': {'errors': [{'message': 'denied'}], 'data': None}, 'none': None, 'garbage': {'data': 5}}
+        for failure in ['errors', 'none', 'garbage', 'raise']:
+            class Forge(FakeForge):
+                def __call__(inner, method, endpoint, payload=None):
+                    if endpoint == 'graphql':
+                        if failure == 'raise':
+                            raise RuntimeError('boom')
+                        return answers[failure]
+                    return FakeForge.__call__(inner, method, endpoint, payload)
+            forge = Forge()
+            sr.upsert_failure(forge, REPO, CTX, FAILURE, 'https://run/100', '2026-12-01T06:00:00Z')
+            with self.subTest(failure=failure):
+                self.assertIsNone(sr.unchanged_attempt(forge, REPO, F1, 'schedule', self.now))
+                sr.upsert_failure(forge, REPO, CTX, FAILURE, 'https://run/101', '2026-12-01T06:30:00Z')
+                self.assertEqual(sr.decode_marker(forge.issues[1]['body'])['attempts'], 2)
+                sr.close_resolved(forge, REPO, 'https://run/102', CTX, self.now)
+                self.assertEqual(forge.issues[1]['state'], 'closed')
+
+    def test_the_editor_query_asks_for_the_last_edit_fields(self):
+        self.skip()
+        self.assertIn(('POST', 'graphql'), self.forge.calls)
+        self.assertIn('lastEditedAt editor{login}', sr.EDITOR_QUERY)
 
 
 class WorkflowTokenTests(unittest.TestCase):
