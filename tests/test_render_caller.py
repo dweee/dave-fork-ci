@@ -14,6 +14,7 @@ class CallerAuthentication(unittest.TestCase):
         revision = 'a' * 40
         text = caller.render('example/controller', revision)
         self.assertIn('      id-token: write\n', text)
+        self.assertIn('      issues: write\n', text)
         self.assertIn('example/controller/.github/workflows/upstream-sync.yml@' + revision, text)
         self.assertIn('tool-revision: ' + revision, text)
         self.assertIn('repository_dispatch:', text)

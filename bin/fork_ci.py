@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from history_filter import filter_history
+import sync_report
 
 SHA = re.compile(r"[a-f0-9]{40}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -29,7 +30,20 @@ STATE = '.fork-ci/upstream-state.json'
 
 
 class Blocked(RuntimeError):
-    pass
+    def __init__(self, message, paths=None, transient=False, deterministic=False):
+        super().__init__(message)
+        self.paths = list(paths or [])
+        self.transient = transient
+        # True only when the same inputs will always fail the same way (conflict, protected path).
+        self.deterministic = deterministic
+
+
+# What the run was doing, and what it knew, when it stopped. Reported to the issue job.
+PROGRESS = {'step': 'start', 'base': '', 'fingerprint': '', 'upstream': {}}
+
+
+def step(name):
+    PROGRESS['step'] = name
 
 
 def git(repo, *args, check=True, extra_env=None, input_data=None):
@@ -43,7 +57,8 @@ def git(repo, *args, check=True, extra_env=None, input_data=None):
                              '-c', 'core.fsmonitor=false', '-c', 'protocol.file.allow=never',
                              *args], cwd=repo, env=env, capture_output=True, input=input_data)
     if check and result.returncode:
-        raise Blocked('Git ' + args[0] + ' failed; check repository policy and permissions')
+        raise Blocked('Git ' + args[0] + ' failed during "' + PROGRESS['step'] + '"; check repository policy and permissions',
+                      transient=args[0] in ('fetch', 'ls-remote', 'push'))
     return result
 
 
@@ -140,9 +155,9 @@ def api(endpoint):
         error.close()
         if error.code == 404:
             return None
-        raise Blocked('Public GitHub metadata unavailable or rate limited') from None
+        raise Blocked('Public GitHub metadata unavailable or rate limited (HTTP ' + str(error.code) + ')', transient=True) from None
     except urllib.error.URLError:
-        raise Blocked('Public GitHub metadata unavailable') from None
+        raise Blocked('Public GitHub metadata unavailable', transient=True) from None
 
 
 def latest_release(repository):
@@ -201,8 +216,10 @@ def restore_protected(repo, base, policy):
         if git(repo, 'cat-file', '-e', base + ':' + root, check=False).returncode == 0:
             git(repo, 'checkout', base, '--', root)
     if unmerged(repo):
+        left = unmerged(repo)
         git(repo, 'merge', '--abort', check=False)
-        raise Blocked('Git operation failed; resolve conflicts or repository policy locally')
+        raise Blocked('Conflicts remain in protected paths after keeping the fork versions; resolve locally',
+                      paths=left, deterministic=True)
 
 
 def guard(repo, base, head, policy, allow_state=False):
@@ -211,11 +228,13 @@ def guard(repo, base, head, policy, allow_state=False):
                if not (allow_state and p == STATE)
                and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
     if blocked:
-        raise Blocked('Upstream changes control/protected files; local review is required')
+        raise Blocked('Upstream changes control/protected files (' + ', '.join(ascii(p) for p in blocked[:10])
+                      + '); local review is required', paths=blocked, deterministic=True)
     for path in ['flake.nix', '.fork-ci.json', *policy.get('required_paths', [])]:
         mode = text(repo, 'ls-tree', head, '--', path).split(' ', 1)[0]
         if mode not in ('100644', '100755', '040000'):
-            raise Blocked('Required fork path was removed or replaced by a symlink/submodule')
+            raise Blocked('Required fork path ' + ascii(path) + ' was removed or replaced by a symlink/submodule',
+                          paths=[path], deterministic=True)
 
 
 def merge_candidate(repo, base, targets, policy, state):
@@ -239,8 +258,12 @@ def merge_candidate(repo, base, targets, policy, state):
                 git(repo, 'merge', '--abort', check=False)
                 if conflicts:
                     paths = ', '.join(ascii(path) for path in conflicts[:10])
-                    raise Blocked('Upstream merge conflicts require local resolution: ' + paths)
-                raise Blocked('Git could not start the upstream merge')
+                    more = ' (and ' + str(len(conflicts) - 10) + ' more)' if len(conflicts) > 10 else ''
+                    raise Blocked('Merging upstream ' + target[:12] + ' into the fork conflicts in '
+                                  + str(len(conflicts)) + ' path(s) and requires local resolution: '
+                                  + paths + more, paths=conflicts, deterministic=True)
+                raise Blocked('Git could not start the merge of upstream ' + target[:12])
+        step('check merged candidate against protected paths')
         restore_protected(repo, base, policy)
         guard(repo, base, 'HEAD', policy)
         # A pending merge is in the index; HEAD still points at its first parent.
@@ -289,13 +312,17 @@ def prepare(args):
     repo = args.work
     repo.mkdir(parents=True, exist_ok=False)
     git(repo, 'init', '--quiet')
+    step('fetch fork default branch')
     git(repo, 'fetch', '--no-tags', url, 'refs/heads/' + target)
     base = text(repo, 'rev-parse', 'FETCH_HEAD')
+    PROGRESS['base'] = base
+    step('read fork policy')
     raw = tree_bytes(repo, base, '.fork-ci.json')
     policy = validate_policy(json.loads(raw))
     upstream = 'https://github.com/' + policy['upstream'] + '.git'
     state = {'version': 1, 'upstream': policy['upstream'], 'track': policy['track']}
     targets = []
+    step('fetch upstream')
     if policy['track'] in ('branch', 'both'):
         git(repo, 'fetch', '--no-tags', upstream, 'refs/heads/' + policy.get('branch', 'main'))
         state['branch'] = text(repo, 'rev-parse', 'FETCH_HEAD^{commit}')
@@ -307,8 +334,11 @@ def prepare(args):
             release['sha'] = text(repo, 'rev-parse', 'FETCH_HEAD^{commit}')
             targets.append(release['sha'])
         state['release'] = release
+    PROGRESS['upstream'] = {k: v for k, v in (('branch', state.get('branch')),
+                                              ('release', (state.get('release') or {}).get('sha'))) if v}
     previous = tree_bytes(repo, base, STATE, optional=True)
     excluded = policy.get('history_exclude', [])
+    step('filter upstream history')
     if excluded:
         state['history_exclude'] = sorted(set(excluded))
         filtered = {revision: filter_history(repo, revision, excluded, git)
@@ -321,6 +351,18 @@ def prepare(args):
     if (previous is not None and json.loads(previous) == state) or not targets:
         emit({'changed': 'false'})
         return
+    PROGRESS['fingerprint'] = sync_report.fingerprint(base, state, attempt_context())
+    seen = failed_before(args, PROGRESS['fingerprint'])
+    if seen:
+        print('Unchanged since failed attempt ' + str(seen.get('last_run')) + ': fork ' + base[:12]
+              + ' and upstream ' + ', '.join(k + ' ' + v[:12] for k, v in PROGRESS['upstream'].items())
+              + ' match the failed attempt (first seen ' + str(seen.get('first_seen')) + '); skipping merge and build. '
+              'Change either side or run the workflow manually to retry.')
+        emit({'changed': 'false', 'fingerprint': PROGRESS['fingerprint'],
+              'unchanged': {'run': seen.get('last_run'), 'fingerprint': PROGRESS['fingerprint'],
+                            'number': seen['number'], 'body_sha256': seen['body_sha256']}})
+        return
+    step('check recorded upstream state')
     # Refuse rewound upstream branches or retagged releases once recorded.
     if previous:
         old = json.loads(previous)
@@ -329,22 +371,52 @@ def prepare(args):
         if old.get('history_exclude', []) != state.get('history_exclude', []):
             raise Blocked('History exclusion policy changed; local review required')
         if old.get('branch') and state.get('branch') and git(repo, 'merge-base', '--is-ancestor', old['branch'], state['branch'], check=False).returncode:
-            raise Blocked('Upstream branch was rewritten; local review required')
+            raise Blocked('Upstream branch was rewritten (recorded ' + old['branch'][:12] + ' is not an ancestor of ' + state['branch'][:12] + '); local review required', deterministic=True)
         if old.get('release') and state.get('release') and old['release']['tag'] == state['release']['tag'] and old['release']['sha'] != state['release']['sha']:
-            raise Blocked('Upstream release tag moved; local review required')
+            raise Blocked('Upstream release tag ' + old['release']['tag'] + ' moved from ' + old['release']['sha'][:12] + ' to ' + state['release']['sha'][:12] + '; local review required', deterministic=True)
+    step('merge upstream into fork')
     candidate = merge_candidate(repo, base, targets, policy, state)
     branch = 'sync/upstream/' + candidate
+    step('publish candidate branch')
     push(repo, url, candidate, 'refs/heads/' + branch, expected='')
     emit({'changed': 'true', 'base': base, 'candidate': candidate, 'candidate_branch': branch,
+          'fingerprint': PROGRESS['fingerprint'], 'upstream': PROGRESS['upstream'],
           'matrix': {'include': [{'system': r['system'], 'runner': policy_runner(r)}
                                  for r in policy['matrix']]}})
+
+
+def attempt_context():
+    """Controller revision and workflow inputs (toJSON(inputs) holds tool-revision), so a
+    controller bump or input change is a different attempt and retries."""
+    raw = os.environ.get('FORK_CI_INPUTS', '')
+    try:
+        return json.dumps(json.loads(raw), sort_keys=True) if raw else ''
+    except ValueError:
+        return raw
+
+
+def failed_before(args, digest):
+    """Marker of an open blocked-sync issue that recorded this exact attempt, if any."""
+    try:
+        found = sync_report.accepted_attempt(github_call, args.repository, digest,
+                                             os.environ.get('GITHUB_EVENT_NAME', ''))
+        # Carry what was accepted so the report job refreshes only that exact body.
+        return dict(found[1], number=found[0]['number'],
+                    body_sha256=sync_report.body_digest(found[0].get('body'))) if found else None
+    except Exception:
+        # Reading issues is an optimization; a denied read or a malformed marker never stops a sync.
+        return None
+
+
+def report(args):
+    sync_report.report(github_call, dict(os.environ, GITHUB_REPOSITORY=args.repository))
 
 
 def verify(repo, base, candidate, target, policy):
     if not SHA.fullmatch(base) or not SHA.fullmatch(candidate):
         raise Blocked('Expected immutable Git revisions')
     if target != base or git(repo, 'merge-base', '--is-ancestor', base, candidate, check=False).returncode:
-        raise Blocked('Main changed or candidate is not a fast-forward descendant')
+        raise Blocked('Fork ' + target[:12] + ' moved from the tested base ' + base[:12] + ' or the candidate is not a fast-forward descendant')
     guard(repo, base, candidate, policy, allow_state=True)
     state = json.loads(tree_bytes(repo, candidate, STATE))
     if state['upstream'] != policy['upstream'] or state['track'] != policy['track']:
@@ -410,6 +482,7 @@ def gate(args, sleep=time.sleep, timeout=1800):
         raise Blocked('Invalid repository or candidate')
     if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', args.workflow) or not re.fullmatch(r'[A-Za-z0-9_. -]{1,60}', args.check):
         raise Blocked('Invalid check workflow or name')
+    step('dispatch and wait for the required check')
     base = 'repos/' + args.repository
     branch = 'sync/upstream/' + args.candidate
     endpoint = base + '/actions/workflows/' + args.workflow
@@ -430,17 +503,17 @@ def gate(args, sleep=time.sleep, timeout=1800):
         if run and run.get('status') == 'completed':
             break
         if waited == timeout:
-            raise Blocked('Timed out waiting for required check ' + args.check)
+            raise Blocked('Timed out waiting for required check ' + args.check + ' on ' + args.candidate[:12])
         delay = min(15, timeout - waited)
         sleep(delay)
         waited += delay
     if run.get('conclusion') != 'success':
-        raise Blocked('Configured check workflow did not pass on the candidate')
+        raise Blocked('Check workflow ' + args.workflow + ' concluded ' + str(run.get('conclusion')) + ' on candidate ' + args.candidate[:12] + ' (run ' + str(run['id']) + ')')
     jobs = github_call('GET', base + '/actions/runs/' + str(run['id']) + '/jobs')
     checks = [job for job in (jobs or {}).get('jobs', [])
               if job.get('head_sha') == args.candidate and job.get('name') == args.check]
     if len(checks) != 1 or checks[0].get('conclusion') != 'success':
-        raise Blocked('Required check ' + args.check + ' did not pass on the candidate')
+        raise Blocked('Required check ' + args.check + ' did not pass on candidate ' + args.candidate[:12] + ' (job missing or not successful in run ' + str(run['id']) + ')')
     status = {'state': 'success', 'context': args.check,
               'description': 'Passed on sync/upstream/' + args.candidate[:12],
               'target_url': 'https://github.com/' + args.repository + '/actions/runs/' + str(run['id'])}
@@ -452,6 +525,7 @@ def gate(args, sleep=time.sleep, timeout=1800):
 def promote(args):
     if not REPO.fullmatch(args.repository):
         raise Blocked('Invalid GitHub repository')
+    step('verify candidate before promotion')
     url = 'https://github.com/' + args.repository + '.git'
     repo = args.work
     repo.mkdir(parents=True, exist_ok=False)
@@ -463,6 +537,7 @@ def promote(args):
         raise Blocked('Candidate branch changed after its build')
     policy = validate_policy(json.loads(tree_bytes(repo, args.base, '.fork-ci.json')))
     verify(repo, args.base, args.candidate, target, policy)
+    step('merge candidate pull request')
     merge_candidate_pr(args)
     emit({'promoted': args.candidate})
 
@@ -488,17 +563,17 @@ def merge_candidate_pr(args):
             or live.get('head', {}).get('sha') != args.candidate
             or live.get('base', {}).get('sha') != args.base
             or live.get('base', {}).get('ref') != args.target):
-        raise Blocked('Pull request head or base changed after candidate validation')
+        raise Blocked('Pull request #' + str(pr['number']) + ' head or base changed after candidate validation (target moved or candidate rewritten)')
     result = github_call('PUT', endpoint + '/merge',
                          {'sha': args.candidate, 'merge_method': 'merge'})
     if not result or not result.get('merged'):
-        raise Blocked('GitHub did not merge the candidate pull request; check its repository rules')
+        raise Blocked('GitHub did not merge pull request #' + str(pr['number']) + '; check the branch ruleset and required checks')
     print('Merged upstream candidate pull request #' + str(pr['number']))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['prepare', 'promote', 'gate'])
+    parser.add_argument('phase', choices=['prepare', 'promote', 'gate', 'report'])
     parser.add_argument('--repository', default=os.environ.get('GITHUB_REPOSITORY', ''))
     parser.add_argument('--target', default='main')
     parser.add_argument('--work', type=Path, required=True)
@@ -511,10 +586,21 @@ def main():
     try:
         if args.phase in ('promote', 'gate') and (not SHA.fullmatch(args.base) or not SHA.fullmatch(args.candidate)):
             raise Blocked('Promotion requires exact revisions')
-        {'prepare': prepare, 'promote': promote, 'gate': gate}[args.phase](args)
+        {'prepare': prepare, 'promote': promote, 'gate': gate, 'report': report}[args.phase](args)
     except (Blocked, OSError, ValueError, KeyError, TypeError, urllib.error.URLError) as error:
         # Do not emit subprocess output, HTTP bodies or token-bearing values.
-        print('Fork maintenance stopped: ' + (str(error) if isinstance(error, Blocked) else 'invalid input or unavailable dependency'), file=sys.stderr)
+        message = str(error) if isinstance(error, Blocked) else 'invalid input or unavailable dependency'
+        print('Fork maintenance stopped at "' + PROGRESS['step'] + '": ' + message, file=sys.stderr)
+        if args.phase != 'report':
+            record = {'step': args.phase + ': ' + PROGRESS['step'], 'message': message,
+                      'paths': getattr(error, 'paths', []),
+                      'deterministic': bool(getattr(error, 'deterministic', False)),
+                      'transient': bool(getattr(error, 'transient', False)) or (
+                          args.phase == 'prepare' and PROGRESS['step'].startswith('fetch')),
+                      'base': PROGRESS['base'], 'fingerprint': PROGRESS['fingerprint'],
+                      'upstream': PROGRESS['upstream']}
+            emit({'failure': sync_report.clean_failure(record, [os.environ.get('GH_TOKEN', '')])
+                  | {k: record[k] for k in ('transient', 'base', 'fingerprint', 'upstream')}})
         return 1
     return 0
 

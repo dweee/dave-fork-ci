@@ -2,7 +2,7 @@ name: Nix fork maintenance
 description: Prepare or promote a preserved-history upstream merge; execute no candidate code.
 inputs:
   phase:
-    description: prepare or promote
+    description: prepare, gate or promote
     required: true
   target-branch:
     description: Fork default branch
@@ -35,6 +35,18 @@ outputs:
   promoted:
     description: Successfully promoted revision
     value: ${{ steps.run.outputs.promoted }}
+  fingerprint:
+    description: Identity of this attempt (fork head plus resolved upstream revisions)
+    value: ${{ steps.run.outputs.fingerprint }}
+  upstream:
+    description: JSON object of the resolved upstream branch/release revisions
+    value: ${{ steps.run.outputs.upstream }}
+  unchanged:
+    description: JSON record when the inputs match an attempt that already failed
+    value: ${{ steps.run.outputs.unchanged }}
+  failure:
+    description: JSON record of why this phase stopped (bounded and sanitized)
+    value: ${{ steps.run.outputs.failure }}
 runs:
   using: composite
   steps:

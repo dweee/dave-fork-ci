@@ -212,6 +212,41 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(ci.text(self.repo, 'ls-tree', candidate, '--', '.fork-ci').split(' ', 1)[0], '040000')
         self.assertTrue((self.repo / ci.STATE).is_file())
 
+    def test_conflict_error_names_the_upstream_revision_and_paths(self):
+        target = self.upstream('upstream.txt', 'upstream side\n')
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        (self.repo / 'upstream.txt').write_text('fork side\n')
+        self.base = self.commit('fork edits the same line')
+        with self.assertRaises(ci.Blocked) as caught:
+            self.candidate(target)
+        self.assertEqual(caught.exception.paths, ['upstream.txt'])
+        self.assertIn('upstream.txt', str(caught.exception))
+        self.assertIn(target[:12], str(caught.exception))
+        self.assertIn('1 path(s)', str(caught.exception))
+
+    def test_main_emits_a_bounded_failure_record_when_a_phase_is_blocked(self):
+        error = ci.Blocked('Merging upstream abc conflicts in 1 path(s): ghp_' + 'a' * 30, paths=['a.txt'])
+        emitted = {}
+        argv = ['fork_ci', 'prepare', '--repository', 'o/r', '--work', '/nonexistent/work']
+        with patch.object(sys, 'argv', argv), patch.object(ci, 'prepare', side_effect=error), \
+                patch.object(ci, 'emit', side_effect=emitted.update), patch.object(ci.sys, 'stderr', io.StringIO()):
+            self.assertEqual(ci.main(), 1)
+        failure = emitted['failure']
+        self.assertEqual(failure['paths'], ['a.txt'])
+        self.assertNotIn('ghp_', failure['message'])
+        self.assertFalse(failure['transient'])
+
+    def test_only_deterministic_blocks_are_marked_for_skipping(self):
+        target = self.upstream('upstream.txt', 'upstream side\n')
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        (self.repo / 'upstream.txt').write_text('fork side\n')
+        self.base = self.commit('fork edits the same line')
+        with self.assertRaises(ci.Blocked) as caught:
+            self.candidate(target)
+        self.assertTrue(caught.exception.deterministic)
+        self.assertFalse(ci.Blocked('Git fetch failed', transient=True).deterministic)
+        self.assertFalse(ci.Blocked('anything else').deterministic)
+
     def test_removed_custom_path_is_blocked(self):
         ci.git(self.repo, 'checkout', '--detach', self.base)
         (self.repo / 'local-patch.txt').unlink()

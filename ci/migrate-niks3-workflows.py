@@ -169,11 +169,11 @@ def attic_install(run):
     ]
 
 
-def permissions(document, job):
+def permissions(document, job, extra=None):
     existing = job.get('permissions', document.get('permissions', {'contents': 'read'}))
     if not isinstance(existing, dict):
         raise MigrationError('Review scalar permissions before adding id-token: write')
-    job['permissions'] = dict(existing) | {'id-token': 'write'}
+    job['permissions'] = dict(existing) | {'id-token': 'write'} | (extra or {})
 
 
 def trusted_gate(job, step):
@@ -276,7 +276,9 @@ def migrate_document(document, controller_revision=None):
             secrets.pop('ATTIC_TOKEN', None)
             if 'secrets' in job and not secrets:
                 del job['secrets']
-            permissions(document, job)
+            # The reusable workflow's report job writes the blocked-sync issue; GitHub rejects the
+            # nested job permission unless the caller grants it.
+            permissions(document, job, {'issues': 'write'})
         steps = job.get('steps', [])
         if CACHE['nix_job'](steps):
             inherited = document.get('env', {}).get('NIX_CONFIG', '')
