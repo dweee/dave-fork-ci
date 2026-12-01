@@ -1026,7 +1026,8 @@ class ArchiveIsEvidenceNotAGate(unittest.TestCase):
 
     def test_the_archive_check_raises_the_dedicated_mismatch_type(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(c, 'archived_manifest', side_effect=c.ArchiveProofMismatch('x')), \
-                patch.object(c, 'run', return_value=''), patch.object(c, 'ROOT', Path(directory)):
+                patch.object(c, 'run', return_value=''), patch.object(c, 'ROOT', Path(directory)), \
+                patch.dict(os.environ, {'NIX_SHARED_DAEMON': '0'}):
             (Path(directory)/'ci').mkdir()
             (Path(directory)/'ci/retained-archives.json').write_text(json.dumps(
                 {'version': 1, 'releases': {self.SHA: {'x86_64-linux': '/nix/store/' + 'z'*0 + '0'*32 + '-retained-release'}}}))
@@ -1818,7 +1819,8 @@ class RetainedArchives(unittest.TestCase):
             selection = {'version': 1, 'releases': {'c'*40: {'x86_64-linux': archive}}}
             (Path(directory) / 'ci/retained-archives.json').write_text(json.dumps(selection))
             with patch.object(c, 'run', return_value='') as run, \
-                    patch.object(c, 'archived_manifest', return_value='validated'):
+                    patch.object(c, 'archived_manifest', return_value='validated'), \
+                    patch.dict(os.environ, {'NIX_SHARED_DAEMON': '0'}):
                 self.assertEqual(c.retained_archive({}, 'c'*40, 'x86_64-linux', {}, [A], {}), 'validated')
             self.assertEqual(run.call_args_list[0].args,
                              ('nix', 'store', 'verify', '--store', c.CACHE, '--sigs-needed', '1', archive))
