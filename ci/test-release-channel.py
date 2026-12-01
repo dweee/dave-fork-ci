@@ -619,6 +619,122 @@ class RedactionForms(unittest.TestCase):
             self.assertNotIn(secret, text)
 
 
+class QuotedCredentials(unittest.TestCase):
+    def test_full_quoted_values_are_redacted_in_every_common_form(self):
+        cases = [
+            ('{"password": "pa ss\\"word tail", "user": "bob"}', ['pa ss', 'word tail'], '"user": "bob"'),
+            ("password: 'it''s a secret' user: bob", ["it''s", 'a secret'], 'user: bob'),
+            ("export API_TOKEN='sp ace'\\''more words' next=ok", ['sp ace', 'more words'], 'next=ok'),
+            ('client_secret="unterminated pass word', ['unterminated', 'pass word'], ''),
+            ('{"api_key":"x y z","n":1}', ['x y z'], '"n":1'),
+            ("access_token: 'abc def' rest", ['abc def'], 'rest'),
+            ('url?sig=abc%20def&ok=1', ['abc%20def'], 'ok=1'),
+        ]
+        for text, secrets, kept in cases:
+            with self.subTest(text=text):
+                out = c.safe_detail('fatal: ' + text)
+                for secret in secrets:
+                    self.assertNotIn(secret, out)
+                self.assertIn(kept, out)
+
+    def test_unterminated_quote_does_not_leak_onto_later_text_of_its_line(self):
+        self.assertNotIn('tail', c.safe_detail('error: password="oops tail'))
+
+
+class MemberErrorsDuringVerification(unittest.TestCase):
+    def test_a_server_error_during_verification_is_final_even_if_upstream_would_match(self):
+        entry = dict(ENTRY)
+        calls = []
+        def info(paths, env, origin):
+            calls.append(origin)
+            if paths[0] == A: return {A: dict(ENTRY, references=[B])}
+            if origin == c.CACHE: raise c.CommandFailure('transport (exit 1)', 'transport')
+            return {B: entry}
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'run', return_value=''):
+            with self.assertRaises(c.CommandFailure) as raised:
+                c.verify([A], {A: dict(ENTRY, references=[B]), B: entry}, {})
+        self.assertEqual(raised.exception.category, 'transport')
+        self.assertNotIn(c.UPSTREAM, calls)
+
+    def test_authorization_failure_is_final_and_confirmed_miss_falls_through(self):
+        def info(paths, env, origin):
+            if paths[0] == A: return {A: dict(ENTRY, references=[B])}
+            if origin == c.CACHE: raise c.CommandFailure('missing-input-or-output (exit 1)', 'missing-input-or-output')
+            return {B: ENTRY}
+        expected = {A: dict(ENTRY, references=[B]), B: ENTRY}
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'run', return_value=''), \
+                patch.object(c, 'narinfo_status', return_value=403):
+            with self.assertRaises(c.CommandFailure) as raised: c.verify([A], dict(expected), {})
+        self.assertEqual(raised.exception.category, 'authorization')
+        with patch.object(c, 'info', side_effect=info), patch.object(c, 'run', return_value=''), \
+                patch.object(c, 'narinfo_status', return_value=404), contextlib.redirect_stdout(io.StringIO()):
+            self.assertRegex(c.verify([A], dict(expected), {}), '^[a-f0-9]{64}$')
+
+
+class MergedReleaseTags(unittest.TestCase):
+    def test_manifest_survives_whichever_tag_of_the_commit_is_processed_last(self):
+        manifest = '/nix/store/' + 'c'*32 + '-release-roots'
+        old = {'commit': 'x', 'proofs': {'x86_64-linux': 'p'}}
+        new = {'commit': 'x', 'proofs': {'x86_64-linux': 'p'}, 'retention': {'x86_64-linux': manifest}}
+        for first, second in [(old, new), (new, old)]:
+            merged = c.merge_records(first, second)
+            self.assertEqual(merged['retention'], {'x86_64-linux': manifest})
+        with self.assertRaises(ValueError):
+            c.merge_records(old, dict(old, proofs={'x86_64-linux': 'q'}))
+
+    def test_ledger_keeps_the_manifest_when_stable_and_tested_tags_share_a_commit(self):
+        manifest = '/nix/store/' + 'c'*32 + '-release-roots'
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)/'source'
+            def git(*args, env=None):
+                return c.subprocess.check_output(['git','-C',str(repo),*args], env=env, stderr=c.subprocess.PIPE, text=True).strip()
+            c.subprocess.run(['git','init','-q','-b','main',str(repo)],check=True)
+            git('config','user.name','Fixture'); git('config','user.email','fixture@example.invalid')
+            (repo/'f').write_text('1'); git('add','f'); git('commit','-qm','one')
+            sha = git('rev-parse','HEAD')
+            base = {'commit': sha, 'proofs': {'x86_64-linux': 'p'}}
+            git('tag','-a','tested-'+sha,'-m',json.dumps(base),env=dict(c.os.environ,GIT_COMMITTER_DATE='2020-01-01T00:00:00Z'))
+            git('tag','-a','stable-'+sha,'-m',json.dumps(dict(base, retention={'x86_64-linux': manifest})),
+                env=dict(c.os.environ,GIT_COMMITTER_DATE='2020-01-02T00:00:00Z'))
+            records, roles = c.release_ledger({'forge':'github','remote':repo.as_uri()})
+        self.assertEqual(records[sha]['retention'], {'x86_64-linux': manifest})
+        self.assertEqual(roles, {'tested-recent-1': sha, 'stable-recent-1': sha})
+
+    def test_a_merged_manifest_makes_an_extra_release_fatal_when_missing(self):
+        t = ExpiredRetainedReleases
+        manifest = t.MANIFEST
+        records = {t.OLD: c.merge_records({'proofs': {}}, {'retention': {'x86_64-linux': manifest}})}
+        probe = ExpiredRetainedReleases('test_other_audit_failures_are_never_downgraded')
+        def audit(*args, **kwargs): raise c.CacheMissing('cache-missing-output: a release root is not in the cache')
+        with self.assertRaises(c.CacheMissing) as raised:
+            probe.retain(records, {'tested-recent-1': t.OLD, 'stable-recent-1': t.OLD}, audit)
+        self.assertIn('pinned', str(raised.exception))
+
+
+class NetrcHostMatching(unittest.TestCase):
+    def test_default_netrc_credentials_are_never_sent(self):
+        import http.server, threading
+        seen = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get('Authorization'))
+                self.send_response(404); self.end_headers()
+            def log_message(self, *args): pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                netrc = Path(directory)/'netrc'
+                netrc.write_text('machine other.example login a password b\ndefault login d password fallback\n')
+                netrc.chmod(0o600)
+                status = c.narinfo_status('http://127.0.0.1:' + str(server.server_port), '/nix/store/' + 'a'*32 + '-x',
+                                          {'NIKS3_NETRC_FILE': str(netrc)})
+        finally:
+            server.shutdown(); server.server_close()
+        self.assertEqual(status, 404)
+        self.assertEqual(seen, [None])
+
+
 class CommandLabels(unittest.TestCase):
     def test_label_is_program_and_subcommand_without_arguments(self):
         self.assertEqual(c.command_label(('git', '-C', '/tmp/x', 'fetch', 'https://u:secret@h/r.git', 'abc')), 'git fetch')

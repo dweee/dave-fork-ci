@@ -163,21 +163,36 @@ def failure_category(diagnostic):
     return next((name for name, pattern in patterns if re.search(pattern, diagnostic, re.I)), 'command-failed')
 
 
-def safe_detail(diagnostic):
-    # Last few Nix error lines, with credentials, URL userinfo and long output removed.
-    lines = [l.strip() for l in diagnostic.splitlines() if l.strip().startswith(('error:', 'fatal:'))][-3:]
-    text = ' | '.join(lines)
+# One credential value: quoted (JSON, YAML with '' escapes, shell or env quotes,
+# also unterminated up to the end of the line) or bare, and adjacent segments such
+# as the shell's 'a'\''b'.
+SECRET_VALUE = (r"""(?:'(?:[^']|'')*(?:'|$)|"(?:[^"\\]|\\.)*(?:"|$)|\\.|[^\s'"\\&,;|}\]]+)+""")
+SECRET_WORDS = r'token|secret|passw(?:or)?d|passwd|apikey|api[_-]key|credential|private[_-]?key|access[_-]?key'
+BROAD_WORDS = SECRET_WORDS + r'|auth|signature|sig|key'
+
+
+def redact(text):
     text = re.sub(r'/nix/store/[0-9a-z]{32}-\S*', '<store-path>', text)
     text = re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
     text = re.sub(r'(\bx-access-token:)\S+', r'\1***', text)
     text = re.sub(r'\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+', '***', text)
-    # URL query parameters and key=value / key: value forms carrying credentials.
-    text = re.sub(r'(?i)([?&;\s\'"]|^)((?:[a-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|apikey|api[_-]key|auth|credential|signature|sig|key)[a-z0-9_.-]*))=[^&\s\'"]+',
-                  r'\1\2=***', text)
-    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|private-token)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;|]+', r'\1: ***', text)
+    # key=value, also with a quoted key and in URL query parameters.
+    text = re.sub(r'(?i)(["\']?)\b([a-z0-9_.-]*(?:' + BROAD_WORDS + r')[a-z0-9_.-]*)\1(\s*=\s*)' + SECRET_VALUE,
+                  r'\1\2\1\3***', text)
+    # key: value (JSON, YAML) for unambiguous credential names only.
+    text = re.sub(r'(?i)(["\']?)\b([a-z0-9_.-]*(?:' + SECRET_WORDS + r')[a-z0-9_.-]*)\1(\s*:\s*)' + SECRET_VALUE,
+                  r'\1\2\1\3***', text)
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|private-token)(["\']?\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?' + SECRET_VALUE,
+                  r'\1\2***', text)
     text = re.sub(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', r'\1 ***', text)
     text = re.sub(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*', '***', text)
-    return text[:300]
+    return text
+
+
+def safe_detail(diagnostic):
+    # Last few Nix/git error lines, with credentials, URL userinfo and long output removed.
+    lines = [l.strip() for l in diagnostic.splitlines() if l.strip().startswith(('error:', 'fatal:'))][-3:]
+    return ' | '.join(redact(line) for line in lines)[:300]
 
 
 # Only transport-class failures of idempotent `nix` commands are retried. Hash,
@@ -458,9 +473,12 @@ def verify(roots, expected, env, archived_cache=None, archived_paths=()):
                                            '\ntrusted-public-keys = ' + KEY + ' ' + UPSTREAM_KEY + ' ' + LEGACY_KEY + '\n')
                 try:
                     remote = info([path], selected_reader, origin)
-                except RuntimeError:
-                    if origin == UPSTREAM or path in roots:
+                except CommandFailure as error:
+                    # Same rule as discovery: only a confirmed miss may fall
+                    # through to the next origin; every other error is final.
+                    if error.category != 'missing-input-or-output':
                         raise
+                    confirm_cache_miss(origin, path, selected_reader, 'release root' if path in roots else 'closure member')
                     continue
                 if remote.get(path) is None:
                     continue
@@ -644,7 +662,9 @@ def narinfo_status(origin, path, env):
     netrc_file = env.get('NIKS3_NETRC_FILE') or os.environ.get('NIKS3_NETRC_FILE')
     if netrc_file and host:
         try:
-            auth = netrc_module.netrc(netrc_file).authenticators(host)
+            # Exact machine entry only: never the file's `default` credentials.
+            entry = netrc_module.netrc(netrc_file).hosts.get(host)
+            auth = (entry[0], entry[1], entry[2]) if entry and entry[2] else None
         except (OSError, netrc_module.NetrcParseError):
             auth = None
         if auth:
@@ -665,6 +685,8 @@ def narinfo_status(origin, path, env):
 
 def confirm_cache_miss(origin, path, env, role):
     """CacheMissing only for an explicit 404; any other answer is a hard error."""
+    if not origin.startswith(('http://', 'https://')):
+        return  # a local archive directory: nix's answer is authoritative
     status = narinfo_status(origin, path, env)
     if status == 404:
         return
@@ -864,6 +886,27 @@ def audit(rules, sha, system, record, env, flake=None, expression=None):
     return {'commit': sha, 'system': system, 'policy': digest(rules), 'proof': proof, 'roots': roots}
 
 
+def merge_records(first, second):
+    """Combine the tested and stable tags of one commit; evidence from either survives.
+
+    Any retention manifest makes the release pinned, so it must not be lost to
+    whichever tag happens to be processed last.
+    """
+    merged = dict(first)
+    for key in ('retention', 'proofs'):
+        values = {}
+        for record in (first, second):
+            for system, value in (record.get(key) or {}).items():
+                if system in values and values[system] != value and key == 'proofs':
+                    raise ValueError('Release tags for one commit disagree about the proof')
+                values.setdefault(system, value)
+        if values:
+            merged[key] = values
+    for key, value in second.items():
+        merged.setdefault(key, value)
+    return merged
+
+
 def release_ledger(rules):
     """Advertised channels plus three recent releases per channel; no deletion.
 
@@ -901,7 +944,7 @@ def release_ledger(rules):
                 raise ValueError('Immutable release tag points at the wrong revision')
             raw = run(*git, 'cat-file', 'tag', name)
             record = json.loads(raw.split('\n\n', 1)[1])
-            result[sha] = record
+            result[sha] = merge_records(result[sha], record) if sha in result else record
         if any(sha not in result for sha in roles.values()):
             raise ValueError('Advertised channel has no immutable release tag')
         return result, roles
