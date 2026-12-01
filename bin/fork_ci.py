@@ -359,7 +359,8 @@ def prepare(args):
               + ' match the failed attempt (first seen ' + str(seen.get('first_seen')) + '); skipping merge and build. '
               'Change either side or run the workflow manually to retry.')
         emit({'changed': 'false', 'fingerprint': PROGRESS['fingerprint'],
-              'unchanged': {'run': seen.get('last_run'), 'fingerprint': PROGRESS['fingerprint']}})
+              'unchanged': {'run': seen.get('last_run'), 'fingerprint': PROGRESS['fingerprint'],
+                            'number': seen['number'], 'body_sha256': seen['body_sha256']}})
         return
     step('check recorded upstream state')
     # Refuse rewound upstream branches or retagged releases once recorded.
@@ -397,8 +398,11 @@ def attempt_context():
 def failed_before(args, digest):
     """Marker of an open blocked-sync issue that recorded this exact attempt, if any."""
     try:
-        return sync_report.unchanged_attempt(github_call, args.repository, digest,
+        found = sync_report.accepted_attempt(github_call, args.repository, digest,
                                              os.environ.get('GITHUB_EVENT_NAME', ''))
+        # Carry what was accepted so the report job refreshes only that exact body.
+        return dict(found[1], number=found[0]['number'],
+                    body_sha256=sync_report.body_digest(found[0].get('body'))) if found else None
     except Exception:
         # Reading issues is an optimization; a denied read or a malformed marker never stops a sync.
         return None

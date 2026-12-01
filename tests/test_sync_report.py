@@ -145,7 +145,8 @@ class UnchangedTests(unittest.TestCase):
         self.assertIsNone(sr.unchanged_attempt(self.forge, REPO, F1, 'workflow_dispatch', STAMP))
 
     def test_touch_updates_only_last_checked_and_posts_no_comment(self):
-        sr.touch_checked(self.forge, REPO, 'https://run/101', '2026-12-01T12:00:00Z')
+        sr.touch_checked(self.forge, REPO, 'https://run/101', '2026-12-01T12:00:00Z',
+                         {'number': 1, 'body_sha256': sr.body_digest(self.forge.issues[1]['body'])})
         after = self.forge.issues[1]['body']
         self.assertIn('Last checked | 2026-12-01T12:00:00Z', after)
         self.assertEqual(sr.decode_marker(after)['last_checked'], '2026-12-01T12:00:00Z')
@@ -207,7 +208,8 @@ class ReportTests(unittest.TestCase):
 
     def test_unchanged_since_failed_attempt_touches_without_comment_or_new_issue(self):
         self.run_report(prepare=self.blocked())
-        outputs = {'unchanged': json.dumps({'run': '200'}), 'fingerprint': F9}
+        outputs = {'unchanged': json.dumps({'run': '200', 'number': 1, 'body_sha256': sr.body_digest(self.forge.issues[1]['body'])}),
+                   'fingerprint': F9}
         sr.report(self.forge, dict(self.env, GITHUB_RUN_ID='201',
                                    NEEDS_JSON=needs(prepare={'result': 'success', 'outputs': outputs})), '2026-12-02T00:00:00Z')
         (issue,) = self.forge.open_issues()
@@ -321,7 +323,7 @@ class TrustTests(unittest.TestCase):
         self.assertIsNone(sr.unchanged_attempt(self.forge, REPO, F1, 'schedule', '2026-12-01T07:00:00Z'))
         before = len(self.forge.writes)
         sr.close_resolved(self.forge, REPO, 'https://run', CTX)
-        sr.touch_checked(self.forge, REPO, 'https://run', STAMP)
+        sr.touch_checked(self.forge, REPO, 'https://run', STAMP, {'number': 1, 'body_sha256': sr.body_digest(self.forge.issues[1]['body'])})
         self.assertEqual(len(self.forge.writes), before)
         self.assertEqual(self.forge.issues[1]['state'], 'open')
 
@@ -436,7 +438,8 @@ class RetryPolicyTests(unittest.TestCase):
         forge = self.issue(True)
         self.assertIsNotNone(self.skip(forge, '2026-12-02T05:59:59Z'))
         # Refreshing last-checked never extends the window; only a real attempt does.
-        sr.touch_checked(forge, REPO, 'run', '2026-12-02T05:00:00Z')
+        sr.touch_checked(forge, REPO, 'run', '2026-12-02T05:00:00Z',
+                         {'number': 1, 'body_sha256': sr.body_digest(forge.issues[1]['body'])})
         self.assertIsNone(self.skip(forge, '2026-12-02T06:00:00Z'))
 
     def test_the_controller_revision_and_inputs_change_the_fingerprint(self):
@@ -594,6 +597,59 @@ class MarkerFreshnessAndEditorTests(unittest.TestCase):
         self.assertIn(('POST', 'graphql'), self.forge.calls)
         self.assertIn('lastEditedAt editor{login}', sr.EDITOR_QUERY)
 
+class AcceptedBodyTests(unittest.TestCase):
+    def setUp(self):
+        self.forge = FakeForge()
+        sr.upsert_failure(self.forge, REPO, CTX, FAILURE, 'https://run/100', '2026-12-01T06:00:00Z')
+        body = self.forge.issues[1]['body']
+        self.accepted = {'number': 1, 'body_sha256': sr.body_digest(body)}
+
+    def patches(self):
+        return [c for c in self.forge.writes if c[0] == 'PATCH']
+
+    def touch(self, accepted):
+        sr.touch_checked(self.forge, REPO, 'run', '2026-12-01T12:00:00Z', accepted)
+
+    def test_the_accepted_body_is_refreshed(self):
+        self.touch(self.accepted)
+        self.assertEqual(len(self.patches()), 1)
+        self.assertEqual(sr.decode_marker(self.forge.issues[1]['body'])['last_checked'], '2026-12-01T12:00:00Z')
+
+    def test_a_human_edit_between_jobs_is_never_republished_as_bot_authored(self):
+        self.forge.issues[1]['body'] += '\nhuman edit'
+        self.touch(self.accepted)
+        self.assertEqual(self.patches(), [])
+        self.assertIn('human edit', self.forge.issues[1]['body'])
+
+    def test_a_refresh_needs_the_accepted_number_digest_and_a_verified_editor(self):
+        for accepted in [None, {}, {'number': 1}, {'number': 2, 'body_sha256': self.accepted['body_sha256']},
+                         {'number': 1, 'body_sha256': 'f' * 64}]:
+            with self.subTest(accepted=accepted):
+                self.touch(accepted)
+        self.forge.last_edit = {'lastEditedAt': '2026-12-01T09:00:00Z', 'editor': {'login': 'moderator'}}
+        self.touch(self.accepted)
+        self.assertEqual(self.patches(), [])
+
+    def test_line_ending_normalisation_does_not_change_the_digest(self):
+        self.assertEqual(sr.body_digest('a\r\nb'), sr.body_digest('a\nb'))
+
+
+class HeaderRedactionTests(unittest.TestCase):
+    def test_quoted_authorization_values_are_redacted_whole(self):
+        samples = ['Authorization: "Bearer a b c"', '"authorization": "Basic x y"', "authorization: 'Bearer it''s s e c r e t'",
+                   'Authorization: "Bearer a b c', "'Authorization' = 'Token one two three' tail", 'Authorization: Bearer abc123456 trailing']
+        for line in samples:
+            out = '\n'.join(sr.sanitize_lines(line))
+            with self.subTest(line=line):
+                for leaked in [' a b', 'b c', 'x y', 'one two', 'three', 's e c', 'abc123456', 'Basic x', 'Bearer a']:
+                    self.assertNotIn(leaked, out)
+                self.assertIn(sr.REDACTED, out)
+        self.assertIn('tail', '\n'.join(sr.sanitize_lines(samples[3 + 1])))
+
+    def test_header_redaction_is_idempotent(self):
+        once = sr.sanitize_lines('Authorization: "Bearer a b c" after')
+        self.assertEqual(sr.sanitize_lines('\n'.join(once)), once)
+
 
 class WorkflowTokenTests(unittest.TestCase):
     source = (ROOT / '.github/workflows/upstream-sync.yml').read_text()
@@ -634,6 +690,16 @@ class WorkflowTokenTests(unittest.TestCase):
         self.assertTrue(command)
         self.assertFalse(any('${{' in line for line in command))
         self.assertTrue(re.search(r'if: \$\{\{ always\(\) && !cancelled\(\)', report))
+
+    def test_report_validates_the_immutable_pin_before_checking_it_out(self):
+        report = self.job('report')
+        prepare = self.job('prepare')
+        rule = "run: '[[ \"$TOOL_REVISION\" =~ ^[0-9a-f]{40}$ ]]'"
+        self.assertIn(rule, prepare)
+        self.assertIn(rule, report)
+        self.assertIn('TOOL_REVISION: ${{ inputs.tool-revision }}', report)
+        self.assertLess(report.index(rule), report.index('actions/checkout'))
+        self.assertLess(report.index(rule), report.index('fork_ci.py report'))
 
     def test_prepare_fingerprints_the_controller_revision_and_inputs(self):
         self.assertIn('FORK_CI_INPUTS: ${{ toJSON(inputs) }}', self.job('prepare'))

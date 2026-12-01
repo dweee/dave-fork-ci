@@ -56,13 +56,14 @@ JOBS = ('prepare', 'build', 'cache', 'gate', 'promote')
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])')
 CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 SECRETS = [
+    # Header values first, quote-aware, so a quoted multi-word value is redacted whole.
+    re.compile(r'''(?i)(["']?authorization["']?[ \t]*[:=][ \t]*)(?:\[redacted\]|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\n]|'')*'?|\S+(?:[ \t]+\S+)?)'''),
     re.compile(r'(?i)\b(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-[A-Za-z0-9]{0,8})[A-Za-z0-9_-]{16,}'),
     re.compile(r'\bA(?:KIA|SIA)[0-9A-Z]{16}\b'),
     re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*'),
     re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)', re.S),
     re.compile(r'(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}'),
     re.compile(r'(?i)(x-access-token:)[^\s@]+'),
-    re.compile(r'(?i)(authorization[ \t]*[:=][ \t]*)\S+(?:[ \t]+\S+)?'),
     # key/value forms: env, YAML, and JSON with a quoted key and a quoted (possibly spaced) value
     re.compile(r'''(?i)(["']?[A-Za-z0-9_.-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential|auth|signature|key)[A-Za-z0-9_.-]{0,40}["']?\s*[:=]\s*)(?:\[redacted\]|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\n]|'')*'?|[^\s,;&}\]]+)'''),
     # secrets carried in URL query strings
@@ -239,7 +240,16 @@ def body_edit_verified(call, repository, number, author=None):
     return isinstance(editor, dict) and editor.get('login') == author
 
 
+def body_digest(body):
+    return hashlib.sha256((body or '').replace('\r\n', '\n').encode()).hexdigest()
+
+
 def unchanged_attempt(call, repository, digest, event, stamp=None):
+    found = accepted_attempt(call, repository, digest, event, stamp)
+    return found[1] if found else None
+
+
+def accepted_attempt(call, repository, digest, event, stamp=None):
     """The marker when this exact attempt already failed deterministically and recently.
 
     Manual runs, empty fingerprints, transient or unclassified failures, and attempts
@@ -255,7 +265,7 @@ def unchanged_attempt(call, repository, digest, event, stamp=None):
     # Honour the skip only when the body is provably untouched or last edited by the bot.
     if not body_edit_verified(call, repository, issue['number']):
         return None
-    return marker
+    return issue, marker
 
 
 def fenced(lines):
@@ -343,10 +353,20 @@ def upsert_failure(call, repository, ctx, failures, run_url, stamp=None):
     print('Updated upstream sync issue #' + str(issue['number']) + ' (attempt ' + str(marker['attempts']) + ')')
 
 
-def touch_checked(call, repository, run_url, stamp=None):
-    """Unchanged since the failed attempt: refresh the last-checked time and post nothing."""
+def touch_checked(call, repository, run_url, stamp=None, accepted=None):
+    """Unchanged since the failed attempt: refresh the last-checked time and post nothing.
+
+    `accepted` is what `prepare` verified: the issue number and the digest of its body.
+    The refresh is written only if the body is still exactly that and was last edited by
+    the bot; otherwise a human edit would be re-published as bot-authored, so skip it."""
     issue, marker = find_issue(call, repository, stamp=stamp)
     if not issue:
+        return
+    accepted = accepted or {}
+    if (issue['number'] != accepted.get('number') or not accepted.get('body_sha256')
+            or body_digest(issue.get('body')) != accepted['body_sha256']
+            or not body_edit_verified(call, repository, issue['number'])):
+        print('The issue body changed since the sync accepted it; not refreshing the last-checked time.')
         return
     marker['last_checked'] = stamp or now()
     # The body is rebuilt from the stored marker plus the previously rendered detail.
@@ -452,7 +472,7 @@ def report(call, env, stamp=None):
     unchanged = parse_json(outputs.get('unchanged'))
     if unchanged:
         print('Unchanged since failed attempt ' + str(unchanged.get('run')) + '; refreshed last-checked time only.')
-        touch_checked(call, repository, run_url, stamp)
+        touch_checked(call, repository, run_url, stamp, unchanged)
         return
     failures, actionable = collect_failures(needs, env.get('FAILURE_DIR'), secrets)
     if not failures:
