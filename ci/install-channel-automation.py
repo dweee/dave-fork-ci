@@ -84,6 +84,50 @@ def schedule_slots(repository):
     return minute_of_day // 60, minute_of_day % 60, digest[2] % 6, digest[3] % 60
 
 
+def _ascii_int(token):
+    return int(token) if re.fullmatch(r'[0-9]+', token) else None
+
+
+def _valid_cron_field(field, low, high):
+    for item in field.split(','):
+        if not item:
+            return False
+        stepped = '/' in item
+        if stepped:
+            parts = item.split('/')
+            step = _ascii_int(parts[1]) if len(parts) == 2 else None
+            if step is None or step < 1:
+                return False
+            base = parts[0]
+        else:
+            base = item
+        if base == '*':
+            continue
+        if '-' in base:
+            bounds = base.split('-')
+            if len(bounds) != 2:
+                return False
+            start, end = _ascii_int(bounds[0]), _ascii_int(bounds[1])
+            if start is None or end is None or not (low <= start <= end <= high):
+                return False
+        elif not stepped:
+            value = _ascii_int(base)
+            if value is None or not (low <= value <= high):
+                return False
+        else:
+            return False
+    return True
+
+
+def _valid_cron(expression):
+    fields = expression.split(' ')
+    if len(fields) != 5:
+        return False
+    # GitHub Actions schedules use 0-6 for day of week (Sunday-Saturday).
+    limits = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
+    return all(_valid_cron_field(field, low, high) for field, (low, high) in zip(fields, limits))
+
+
 def release_cron(repository):
     hour, minute, _, _ = schedule_slots(repository)
     return f'{minute} {hour} * * *'
@@ -208,6 +252,18 @@ def install(args):
     workflows = config.get('inputCheckWorkflows', [])
     if not isinstance(workflows, list) or any(not isinstance(w, str) or not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', w) for w in workflows):
         raise SystemExit('inputCheckWorkflows must contain workflow filenames')
+    release_push_paths = config.get('releasePushPaths')
+    if release_push_paths is not None:
+        if (not isinstance(release_push_paths, list) or not release_push_paths
+                or any(not isinstance(p, str) or not p.strip() or '\n' in p or '\r' in p for p in release_push_paths)
+                or not any(not p.startswith('!') for p in release_push_paths)):
+            raise SystemExit('releasePushPaths must be a non-empty list of path patterns with at least one positive inclusion')
+        if counterpart:
+            raise SystemExit('releasePushPaths cannot be combined with githubCounterpartCi paths-ignore')
+    release_cron_override = config.get('releaseCron')
+    if release_cron_override is not None:
+        if not isinstance(release_cron_override, str) or not _valid_cron(release_cron_override):
+            raise SystemExit('releaseCron must be a valid five-field cron expression')
     config.update(version=1, forge=forge, repository=args.repository, branch=args.branch,
                   remote=('https://github.com/' if github else 'https://git.monke.fail/')+args.repository+'.git')
     ci = root / 'ci'
@@ -274,6 +330,7 @@ def install(args):
 
         intel = "runner.os == 'macOS' && runner.arch == 'X64'"
         common = 'accept-flake-config = false\nmax-jobs = 1\ncores = '+str(cores)+'\n' + CACHE_CONF
+        intel_common = 'accept-flake-config = false\nmax-jobs = 1\ncores = 1\n' + CACHE_CONF
         cleanup_steps = []
         if cleanup:
             cleanup_steps = [{'name': 'Reclaim hosted runner space for Nix', 'uses': HOSTED_CLEANUP,
@@ -288,10 +345,10 @@ def install(args):
              'with': {'source-tag': 'v3.24.1', 'summarize': False, 'kvm': False,
                       'extra-conf': 'experimental-features = nix-command flakes parallel-eval\n'
                                     'eval-cores = 2\n'+common}},
-            # Determinate no longer supports Intel macOS; preserve that native build.
+            # Determinate no longer supports Intel macOS; preserve that native build at one core.
             {'uses': INTEL_DARWIN_INSTALL, 'if': expr(intel),
              'with': {'nix_version': '2.34.7', 'enable_kvm': False,
-                      'nix_conf': 'experimental-features = nix-command flakes\n'+common}},
+                      'nix_conf': 'experimental-features = nix-command flakes\n'+intel_common}},
             {'name': 'Check Determinate Nix and daemon', 'if': expr('!('+intel+')'),
              'run': "nix --version | grep -F 'Determinate Nix 3.24.1'\nnix store info --store daemon --json"},
         ]
@@ -361,11 +418,11 @@ def install(args):
             native.update(needs=['test'], outputs={'proof': expr('steps.release.outputs.proof'),
                                                    'retention': expr('steps.release.outputs.retention')},
                           **{'if': expr("github.event_name != 'pull_request' && " + trusted_ref)})
-            # Keep derivations serial to bound memory, while allowing the
-            # Linux builders to use every CPU assigned to their runners. The
-            # macOS runners have 7 GB for 3 cores, so they stay at one core.
+            # Keep derivations serial (max-jobs = 1) to bound memory while
+            # letting Linux and Apple Silicon macOS runners use every assigned
+            # core. Intel macOS runners stay at one core.
             native['steps'] = checkout(expr('needs.test.outputs.revision'))+bootstrap(
-                cores=0 if system in {'x86_64-linux', 'aarch64-linux'} else 1, runner=native['runs-on'], cleanup=True)+[
+                cores=0 if system in {'x86_64-linux', 'aarch64-linux', 'aarch64-darwin'} else 1, runner=native['runs-on'], cleanup=True)+[
                 # GitHub reads and publishes through OIDC; Forgejo uses the
                 # repository-scoped Niks3 netrc and write token.
                 {'name': 'Configure job-local private cache reader',
@@ -454,9 +511,11 @@ def install(args):
         jobs['promote'] = promoter
         triggers = {
             'push': {'branches': [args.branch]},
-            'schedule': [{'cron': release_cron(args.repository)}],
+            'schedule': [{'cron': release_cron_override or release_cron(args.repository)}],
             'workflow_dispatch': {'inputs': {'channel': {'type': 'choice', 'options': ['tested', 'stable'], 'default': 'tested'},
                                              'revision': {'type': 'string', 'description': 'Exact tested commit for stable; empty uses the event commit', 'required': False}}}}
+        if release_push_paths:
+            triggers['push']['paths'] = list(release_push_paths)
         if counterpart:
             # GitHub checks pull requests. Pushes that only touch non-build
             # paths skip the private-cache build; the nightly run catches up.
@@ -618,11 +677,15 @@ Required repository configuration:
 - Every job reads and publishes through the public HTTPS Niks3 URL. The aarch64
   Linux retention job runs on braco, which executes one job at a time: it queues
   behind other repositories' aarch64 jobs.
-- Schedules keep their cadence (release channels nightly, input updates every six
-  hours) but start at a per-repository offset derived from a SHA-256 of
-  `owner/name`: release channels at a minute of the UTC day (00:00-23:59), input updates at a
-  minute in each six-hour slot starting at hour 0-5 UTC. The offset is stable, so
-  repositories no longer fire in the same minute.
+- Schedules keep their cadence (release channels nightly unless overridden by
+  optional `releaseCron`, input updates every six hours) and start at a
+  per-repository offset derived from a SHA-256 of `owner/name`: release
+  channels at a minute of the UTC day (00:00-23:59), input updates at a
+  minute in each six-hour slot starting at hour 0-5 UTC. The offset is stable,
+  so repositories no longer fire in the same minute. Optional
+  `releasePushPaths` restricts `release-channels.yml` push triggers to matching
+  paths (for example `flake.nix`, `flake.lock`, and `ci/channels.json` when
+  changed-package workflows cover leaf merges).
 - On Forgejo, `UPDATE_TOKEN` belongs to the restricted `flakey-updater` account. A
   restricted account has no implicit repository access (the API answers 404), so
   the owner must grant it write access to this repository once, with an admin

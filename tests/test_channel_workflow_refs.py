@@ -152,13 +152,46 @@ class ChannelWorkflowRefs(unittest.TestCase):
                     self.assertFalse(steps)
         self.assertGreater(changed, 0)
 
-    def test_github_linux_builders_use_every_core_and_macos_stays_serial(self):
+    def test_github_native_builders_use_every_core_while_intel_macos_stays_serial(self):
         with tempfile.TemporaryDirectory() as directory:
-            jobs = self.generated('github', directory, ('x86_64-linux', 'aarch64-linux', 'aarch64-darwin'))['release-channels']['jobs']
-        for system, cores in {'x86_64_linux': 'cores = 0', 'aarch64_linux': 'cores = 0', 'aarch64_darwin': 'cores = 1'}.items():
+            jobs = self.generated('github', directory, ('x86_64-linux', 'aarch64-linux', 'aarch64-darwin', 'x86_64-darwin'))['release-channels']['jobs']
+        for system, cores in {'x86_64_linux': 'cores = 0', 'aarch64_linux': 'cores = 0', 'aarch64_darwin': 'cores = 0', 'x86_64_darwin': 'cores = 1'}.items():
             installs = [s for s in jobs['build_' + system]['steps'] if s.get('uses') == installer.INSTALL]
             self.assertIn(cores + '\n', installs[0]['with']['extra-conf'], system)
             self.assertIn('max-jobs = 1\n', installs[0]['with']['extra-conf'], system)
+            fallbacks = [s for s in jobs['build_' + system]['steps'] if s.get('uses') == installer.INTEL_DARWIN_INSTALL]
+            self.assertIn('cores = 1\n', fallbacks[0]['with']['nix_conf'], system)
+            self.assertIn('max-jobs = 1\n', fallbacks[0]['with']['nix_conf'], system)
+
+    def test_release_push_paths_and_cron_overrides_are_validated_and_applied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow = self.generated('github', directory, extra={
+                'releasePushPaths': ['flake.nix', 'flake.lock', 'ci/channels.json'],
+                'releaseCron': '23 1 * * 0,3',
+            })['release-channels']
+            self.assertEqual(workflow['on']['push'], {
+                'branches': ['main'],
+                'paths': ['flake.nix', 'flake.lock', 'ci/channels.json'],
+            })
+            self.assertEqual(workflow['on']['schedule'], [{'cron': '23 1 * * 0,3'}])
+        for forge, extra in [
+            ('github', {'releaseCron': 'not a cron'}),
+            ('github', {'releaseCron': '99 25 * * *'}),
+            ('github', {'releaseCron': '0 0 32 * *'}),
+            ('github', {'releaseCron': '0 0 * 13 *'}),
+            ('github', {'releaseCron': '0 0 * * 7'}),
+            ('github', {'releaseCron': '0 0 * * 8'}),
+            ('github', {'releaseCron': '*/0 * * * *'}),
+            ('github', {'releaseCron': '5/10 * * * *'}),
+            ('github', {'releaseCron': '\uff10 0 * * *'}),
+            ('github', {'releasePushPaths': []}),
+            ('github', {'releasePushPaths': ['!docs/**']}),
+            ('github', {'releasePushPaths': ['bad\npath']}),
+            ('forgejo', {'githubCounterpartCi': True, 'releasePushPaths': ['flake.nix']}),
+        ]:
+            with self.subTest(forge=forge, extra=extra), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(SystemExit):
+                    self.generated(forge, directory, extra=extra)
 
     def test_github_bootstraps_determinate_with_intel_macos_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
