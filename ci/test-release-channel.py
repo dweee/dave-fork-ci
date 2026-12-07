@@ -301,6 +301,30 @@ class InventoryPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Build-only packages must belong'):
             self.policy({'x86_64-linux': ['missing']})
 
+    def test_paused_packages_and_checks_are_validated_and_excluded_from_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'ci').mkdir()
+            targets = {'x86_64-linux': [{'attribute': 'packages.x86_64-linux.app', 'visibility': 'public'}]}
+            base = {'version': 1, 'forge': 'github', 'repository': 'o/r',
+                    'remote': 'https://github.com/o/r.git', 'targets': targets}
+            with patch.object(c, 'ROOT', root):
+                (root/'ci/channels.json').write_text(json.dumps(base | {'pausedPackages': ['setup']}))
+                with self.assertRaisesRegex(ValueError, 'require a package inventory'):
+                    c.policy()
+                (root/'nix').mkdir()
+                (root/'nix/platforms.json').write_text(json.dumps({'x86_64-linux': ['app', 'setup']}))
+                (root/'ci/channels.json').write_text(json.dumps(base | {'pausedPackages': ['setup'], 'pausedChecks': ['setup-module']}))
+                self.assertEqual(c.policy()['pausedPackages'], ['setup'])
+                (root/'ci/channels.json').write_text(json.dumps(base | {'pausedPackages': ['setup', 'unknown']}))
+                with self.assertRaisesRegex(ValueError, 'catalog native inventory'):
+                    c.policy()
+                for bad_field in ('pausedPackages', 'pausedChecks'):
+                    for bad_val in ('setup', ['bad/name'], ['']):
+                        (root/'ci/channels.json').write_text(json.dumps(base | {bad_field: bad_val}))
+                        with self.subTest(field=bad_field, value=bad_val), self.assertRaisesRegex(ValueError, 'Invalid paused'):
+                            c.policy()
+
     def test_tool_hash_manifest_rejects_modified_or_missing_helpers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1222,6 +1246,13 @@ class PublishedMetadataGate(unittest.TestCase):
 
 
 class NativeCheckSelection(unittest.TestCase):
+    def test_paused_native_checks_include_paused_packages_and_checks(self):
+        rules = {'pausedPackages': ['horizon', 'horizon-server'], 'pausedChecks': ['horizon-server-module']}
+        checks = ['horizon', 'horizon-server', 'horizon-server-module', 'horizon-darwin-module', 'real-test']
+        self.assertEqual(c.paused_native_checks(rules, checks),
+                         {'horizon', 'horizon-server', 'horizon-server-module'})
+        self.assertEqual(c.paused_native_checks({}, checks), set())
+
     def test_checks_reusing_inventory_outputs_are_skipped(self):
         outputs = {'hello': [A], 'multi': [A, B], 'real-test': ['/nix/store/' + 'c'*32 + '-test']}
         self.assertEqual(c.distinct_checks(outputs, [A]), ['multi', 'real-test'])
