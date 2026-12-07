@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import importlib.util
 import contextlib
 import io
@@ -299,6 +300,65 @@ class InventoryPolicy(unittest.TestCase):
         self.assertEqual(self.policy({'x86_64-linux': ['setup']})['repository'], 'o/r')
         with self.assertRaisesRegex(ValueError, 'Build-only packages must belong'):
             self.policy({'x86_64-linux': ['missing']})
+
+    def test_tool_hash_manifest_rejects_modified_or_missing_helpers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'ci').mkdir()
+            targets = {'x86_64-linux': [{'attribute': 'packages.x86_64-linux.app', 'visibility': 'public'}]}
+            (root/'ci/channels.json').write_text(json.dumps({'version': 1, 'forge': 'github', 'repository': 'o/r',
+                                                             'remote': 'https://github.com/o/r.git', 'targets': targets}))
+            hashes = {}
+            for name in c.CORE_TOOL_HASHES:
+                path = root / 'ci' / name
+                path.write_bytes(b'# clean helper\n')
+                hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            helper = root / 'ci/release-channel.py'
+            digest = hashes['release-channel.py']
+            manifest = root / 'ci/channel-tool-hashes.json'
+            with patch.object(c, 'ROOT', root):
+                # Absent manifest remains allowed for older consumers and fixtures.
+                self.assertEqual(c.policy()['repository'], 'o/r')
+                manifest.write_text(json.dumps(hashes))
+                self.assertEqual(c.policy()['repository'], 'o/r')
+                helper.write_bytes(b'# tampered helper\n')
+                with self.assertRaisesRegex(ValueError, 'do not match'):
+                    c.policy()
+                helper.unlink()
+                with self.assertRaisesRegex(ValueError, 'do not match'):
+                    c.policy()
+                helper.write_bytes(b'# clean helper\n')
+                outside = Path(directory) / 'outside.py'
+                outside.write_bytes(b'# clean helper\n')
+                helper.unlink()
+                helper.symlink_to(outside)
+                with self.assertRaisesRegex(ValueError, 'do not match'):
+                    c.policy()
+                helper.unlink()
+                helper.write_bytes(b'# clean helper\n')
+                for bad_manifest in (json.dumps({}), json.dumps(['release-channel.py'])):
+                    manifest.write_text(bad_manifest)
+                    with self.assertRaisesRegex(ValueError, 'Invalid'):
+                        c.policy()
+                manifest.write_text(json.dumps({k: v for k, v in hashes.items() if k != 'automation-forge.py'}))
+                with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                    c.policy()
+                for bad_entry in (hashes | {'../escape.py': digest},
+                                  hashes | {'.': digest},
+                                  hashes | {'..': digest},
+                                  hashes | {'release-channel.py': 'not-hex'}):
+                    manifest.write_text(json.dumps(bad_entry))
+                    with self.assertRaisesRegex(ValueError, 'Malformed'):
+                        c.policy()
+                real_manifest = Path(directory) / 'real-manifest.json'
+                real_manifest.write_text(json.dumps(hashes))
+                manifest.unlink()
+                manifest.symlink_to(real_manifest)
+                with self.assertRaisesRegex(ValueError, 'Invalid'):
+                    c.policy()
+                real_manifest.unlink()
+                with self.assertRaisesRegex(ValueError, 'Invalid'):
+                    c.policy()
 
 
 class CacheIdentity(unittest.TestCase):

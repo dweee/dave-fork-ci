@@ -1,6 +1,9 @@
 {
   "targets": {},
   "excludedSystems": [],
+  "inputCheckWorkflows": [
+    "checks.yml"
+  ],
   "submodules": false,
   "integrationInventory": false,
   "version": 1,

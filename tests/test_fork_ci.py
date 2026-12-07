@@ -339,6 +339,24 @@ class MetadataTests(unittest.TestCase):
             build.return_value.open.side_effect = ci.urllib.error.HTTPError('https://api.github.com/', 404, 'missing', {}, None)
             self.assertIsNone(ci.api('repos/example/project/releases/latest'))
 
+    def test_report_tolerates_disabled_issues_410(self):
+        args = ci.argparse.Namespace(repository='owner/tool')
+        with patch.object(ci.urllib.request, 'build_opener') as build, \
+                patch.dict(ci.os.environ, {'GH_TOKEN': 'fixture-token', 'NEEDS_JSON': json.dumps({
+                    'prepare': {'result': 'failure'},
+                    'build': {'result': 'skipped'},
+                    'cache': {'result': 'skipped'},
+                    'gate': {'result': 'skipped'},
+                    'promote': {'result': 'skipped'},
+                })}):
+            build.return_value.open.side_effect = ci.urllib.error.HTTPError('https://api.github.com/', 410, 'gone', {}, None)
+            with self.assertRaises(ci.IssuesDisabled):
+                ci.github_call('GET', 'repos/owner/tool/issues')
+            with self.assertRaises(ci.Blocked) as non_issue:
+                ci.github_call('GET', 'repos/owner/tool/pulls/1')
+            self.assertNotIsInstance(non_issue.exception, ci.IssuesDisabled)
+            ci.report(args)
+
 
 if __name__ == '__main__':
     unittest.main()

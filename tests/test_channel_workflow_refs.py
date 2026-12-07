@@ -30,7 +30,8 @@ class ChannelWorkflowRefs(unittest.TestCase):
                 for name, job in workflow['jobs'].items():
                     steps = job['steps']
                     cleanup = [s for s in steps if s.get('uses') == installer.HOSTED_CLEANUP]
-                    expected = forge == 'github' and workflow_name == 'release-channels' and name.startswith('build_')
+                    expected = (forge == 'github' and workflow_name == 'release-channels'
+                                and name.startswith('build_') and name != 'build_x86_64_darwin')
                     self.assertEqual(bool(cleanup), expected, (forge, workflow_name, name))
                     if not expected:
                         self.assertNotIn('build-dir = /nix/build', str(steps))
@@ -40,7 +41,6 @@ class ChannelWorkflowRefs(unittest.TestCase):
                     self.assertLess(steps.index(cleanup[0]), first_install)
                     self.assertEqual(cleanup[0]['with']['hatchet-protocol'], 'cleave')
                     self.assertIn('16384', cleanup[0]['with']['root-safe-haven'])
-                    self.assertIn("runner.arch == 'X64'", cleanup[0]['if'])
                     conf = steps[first_install]['with']['extra-conf']
                     self.assertEqual('build-dir = /nix/build' in conf, name.endswith('_linux'))
 
@@ -155,13 +155,18 @@ class ChannelWorkflowRefs(unittest.TestCase):
     def test_github_native_builders_use_every_core_while_intel_macos_stays_serial(self):
         with tempfile.TemporaryDirectory() as directory:
             jobs = self.generated('github', directory, ('x86_64-linux', 'aarch64-linux', 'aarch64-darwin', 'x86_64-darwin'))['release-channels']['jobs']
-        for system, cores in {'x86_64_linux': 'cores = 0', 'aarch64_linux': 'cores = 0', 'aarch64_darwin': 'cores = 0', 'x86_64_darwin': 'cores = 1'}.items():
+        for system, cores in {'x86_64_linux': 'cores = 0', 'aarch64_linux': 'cores = 0', 'aarch64_darwin': 'cores = 0'}.items():
             installs = [s for s in jobs['build_' + system]['steps'] if s.get('uses') == installer.INSTALL]
+            self.assertEqual(len(installs), 1, system)
             self.assertIn(cores + '\n', installs[0]['with']['extra-conf'], system)
             self.assertIn('max-jobs = 1\n', installs[0]['with']['extra-conf'], system)
-            fallbacks = [s for s in jobs['build_' + system]['steps'] if s.get('uses') == installer.INTEL_DARWIN_INSTALL]
-            self.assertIn('cores = 1\n', fallbacks[0]['with']['nix_conf'], system)
-            self.assertIn('max-jobs = 1\n', fallbacks[0]['with']['nix_conf'], system)
+            self.assertEqual([s for s in jobs['build_' + system]['steps'] if s.get('uses') == installer.INTEL_DARWIN_INSTALL], [], system)
+        intel_steps = jobs['build_x86_64_darwin']['steps']
+        self.assertEqual([s for s in intel_steps if s.get('uses') == installer.INSTALL], [])
+        fallbacks = [s for s in intel_steps if s.get('uses') == installer.INTEL_DARWIN_INSTALL]
+        self.assertEqual(len(fallbacks), 1)
+        self.assertIn('cores = 1\n', fallbacks[0]['with']['nix_conf'])
+        self.assertIn('max-jobs = 1\n', fallbacks[0]['with']['nix_conf'])
 
     def test_release_push_paths_and_cron_overrides_are_validated_and_applied(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -193,25 +198,30 @@ class ChannelWorkflowRefs(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.generated(forge, directory, extra=extra)
 
-    def test_github_bootstraps_determinate_with_intel_macos_fallback(self):
+    def test_github_bootstraps_determinate_only_on_non_intel_and_quick_install_on_intel_macos(self):
         with tempfile.TemporaryDirectory() as directory:
             workflows = self.generated('github', directory, ('x86_64-linux', 'x86_64-darwin'))
-        for workflow in workflows.values():
-            for job in workflow['jobs'].values():
+        for wf_name, workflow in workflows.items():
+            for job_name, job in workflow['jobs'].items():
                 steps = job['steps']
                 installs = [step for step in steps if step.get('uses') == installer.INSTALL]
-                if not installs:
-                    continue
-                self.assertEqual(len(installs), 1)
-                step = installs[0]
-                self.assertEqual(step['with']['source-tag'], 'v3.24.1')
-                self.assertIn('parallel-eval', step['with']['extra-conf'])
-                self.assertIn('eval-cores = 2', step['with']['extra-conf'])
-                self.assertIn("runner.arch == 'X64'", step['if'])
-                fallback = [s for s in steps if s.get('uses') == installer.INTEL_DARWIN_INSTALL]
-                self.assertEqual(len(fallback), 1)
-                self.assertIn("runner.os == 'macOS'", fallback[0]['if'])
-                self.assertTrue(any(s.get('name') == 'Check Determinate Nix and daemon' for s in steps))
+                fallbacks = [s for s in steps if s.get('uses') == installer.INTEL_DARWIN_INSTALL]
+                if job.get('runs-on') == 'macos-15-intel':
+                    self.assertEqual(installs, [], (wf_name, job_name))
+                    self.assertEqual(len(fallbacks), 1, (wf_name, job_name))
+                    self.assertNotIn('if', fallbacks[0])
+                elif installs:
+                    self.assertEqual(len(installs), 1, (wf_name, job_name))
+                    self.assertEqual(fallbacks, [], (wf_name, job_name))
+                    step = installs[0]
+                    self.assertEqual(step['with']['source-tag'], 'v3.24.1')
+                    self.assertIn('parallel-eval', step['with']['extra-conf'])
+                    self.assertIn('eval-cores = 2', step['with']['extra-conf'])
+                    self.assertNotIn('if', step)
+                    self.assertTrue(any(s.get('name') == 'Check Determinate Nix and daemon' for s in steps))
+        self.assertEqual(workflows['pr-checks']['jobs']['test']['timeout-minutes'], 30)
+        self.assertEqual(workflows['release-channels']['jobs']['test']['timeout-minutes'], 30)
+        self.assertEqual(workflows['release-channels']['jobs']['promote']['timeout-minutes'], 30)
 
     def test_pr_selection_does_not_reference_dispatch_inputs(self):
         for forge in ('github', 'forgejo'):
