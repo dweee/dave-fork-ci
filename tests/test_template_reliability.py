@@ -294,6 +294,42 @@ class Installer(unittest.TestCase):
                     for job_name, job in workflow.get('jobs', {}).items():
                         self.assertNotIn('id-token', job.get('permissions', {}), (forge, name, job_name))
 
+    def test_github_scheduled_monitor_uses_least_privilege_and_automation_checks_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflows = self.install(directory, 'github')
+        sched = workflows['scheduled-updates.yml']
+        self.assertEqual(sched['permissions'], {'contents': 'read'})
+        self.assertEqual(sched['jobs']['monitor']['permissions'], {'contents': 'read', 'issues': 'write'})
+        self.assertEqual(sched['jobs']['inputs']['permissions'],
+                         {'contents': 'write', 'pull-requests': 'write', 'actions': 'write', 'statuses': 'write'})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'flake.nix').touch()
+            policy = root / 'policy.json'
+            policy.write_text(json.dumps({'targets': {}, 'excludedSystems': ['aarch64-darwin']}))
+            args = SimpleNamespace(directory=root, forge='forgejo', repository='fixture/tool', branch='main', policy=policy)
+            yaml_mod = SimpleNamespace(SafeDumper=SimpleNamespace(add_representer=lambda *a: None),
+                                       safe_dump=lambda value, **kw: json.dumps(value))
+            with patch.dict('sys.modules', {'yaml': yaml_mod}):
+                installer.install(args)
+            auto = json.loads((root / '.forgejo/workflows/automation-checks.yml').read_text().split('\n', 1)[1])
+        self.assertEqual(auto['jobs']['test']['timeout-minutes'], 30)
+        self.assertNotIn('id-token', auto.get('permissions', {}))
+        self.assertNotIn('id-token', auto['jobs']['test'].get('permissions', {}))
+
+    def test_controller_input_check_workflows_are_dispatchable(self):
+        import yaml
+        policy = json.loads((ROOT / 'ci/channels.json').read_text())
+        configured = policy.get('inputCheckWorkflows', [])
+        self.assertIn('checks.yml', configured)
+        for workflow in configured:
+            path = ROOT / '.github/workflows' / workflow
+            self.assertTrue(path.is_file(), workflow)
+            doc = yaml.safe_load(path.read_text())
+            triggers = doc.get('on', doc.get(True, {}))
+            self.assertIn('workflow_dispatch', triggers, workflow)
+
     def test_controller_helper_hashes_match_manifest(self):
         self.assertTrue((ROOT / 'ci/channel-tool-hashes.json').is_file())
         with patch.object(channel, 'ROOT', ROOT):

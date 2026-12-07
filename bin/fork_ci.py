@@ -466,7 +466,7 @@ def github_call(method, endpoint, payload=None):
         error.close()
         if error.code in (404, 422):
             return None
-        if error.code == 410:
+        if error.code == 410 and ('/issues' in endpoint or '/labels' in endpoint):
             raise IssuesDisabled('GitHub API call failed with status 410') from None
         raise Blocked('GitHub API call failed with status ' + str(error.code)) from None
 

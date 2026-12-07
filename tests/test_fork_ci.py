@@ -352,6 +352,9 @@ class MetadataTests(unittest.TestCase):
             build.return_value.open.side_effect = ci.urllib.error.HTTPError('https://api.github.com/', 410, 'gone', {}, None)
             with self.assertRaises(ci.IssuesDisabled):
                 ci.github_call('GET', 'repos/owner/tool/issues')
+            with self.assertRaises(ci.Blocked) as non_issue:
+                ci.github_call('GET', 'repos/owner/tool/pulls/1')
+            self.assertNotIsInstance(non_issue.exception, ci.IssuesDisabled)
             ci.report(args)
 
 

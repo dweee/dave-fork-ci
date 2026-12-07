@@ -548,6 +548,8 @@ def install(args):
          'if': expr('always() && github.event.repository.has_issues' if github else 'always()'),
          'env': {'AUTOMATION_TOKEN': expr('secrets.UPDATE_TOKEN || github.token')},
          'run': python('ci/automation-forge.py report')}]
+    if github:
+        monitor['permissions'] = {'contents': 'read', 'issues': 'write'}
     jobs = {'monitor': monitor}
     if not source_only:
         updater = job(None if github else 'nix-light')
@@ -566,7 +568,7 @@ def install(args):
         jobs['inputs'] = updater
     write('scheduled-updates.yml', {'name': 'Input and manual version monitoring',
           'on': {'schedule': [{'cron': updates_cron(args.repository)}], 'workflow_dispatch': {}},
-          'permissions': {'contents': 'write', 'issues': 'write', 'pull-requests': 'write', **({'actions': 'write'} if github else {})},
+          'permissions': {'contents': 'read'} if github else {'contents': 'write', 'issues': 'write', 'pull-requests': 'write'},
           'concurrency': {'group': 'scheduled-input-updates', 'cancel-in-progress': False}, 'jobs': jobs})
     if github:
         install_unacquired_retry(root, workflow_dir, write)

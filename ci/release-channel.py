@@ -324,13 +324,15 @@ def digest(value):
 CORE_TOOL_HASHES = (
     'caches.json', 'cache-config.py', 'release-channel.py', 'automation-forge.py',
     'configure-niks3.py', 'push-niks3.py', 'niks3-oidc-token.py', 'install-niks3.sh',
-    'update-inputs.py', 'update-monitor.py',
+    'retain-build-outputs.py', 'transfer-closures.py', 'update-inputs.py', 'update-monitor.py',
 )
 
 
 def verify_tool_hashes():
     """Detect drift between installed ci/ helpers and ci/channel-tool-hashes.json when present."""
     manifest_path = ROOT / 'ci/channel-tool-hashes.json'
+    if manifest_path.is_symlink():
+        raise ValueError('Invalid channel tool hash manifest')
     if not manifest_path.exists():
         return
     recorded = json.loads(manifest_path.read_text())
@@ -339,11 +341,11 @@ def verify_tool_hashes():
     if any(name not in recorded for name in CORE_TOOL_HASHES):
         raise ValueError('Incomplete channel tool hash manifest')
     for name, expected in recorded.items():
-        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', name)
+        if (not isinstance(name, str) or name in {'.', '..'} or not re.fullmatch(r'[A-Za-z0-9._-]+', name)
                 or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)):
             raise ValueError('Malformed entry in channel tool hash manifest')
         target = ROOT / 'ci' / name
-        if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+        if target.is_symlink() or not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != expected:
             raise ValueError('Channel helper bytes do not match ci/channel-tool-hashes.json: ' + name)
 
 

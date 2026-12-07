@@ -251,24 +251,32 @@ class ApiRetries(unittest.TestCase):
         self.assertEqual(len([c for c in mocked.call_args_list if c.args[1] == 'POST']), 1 + len(a.API_RETRY_DELAYS))
         self.assertEqual([c.args[0] for c in sleep.call_args_list], list(a.API_RETRY_DELAYS))
 
-        def fail_403(r, method, endpoint, data=None):
-            if method == 'POST':
-                raise HTTPError('u', 403, 'forbidden', {}, None)
-            return {'workflow_runs': []}
-        with patch.object(a, 'api', side_effect=fail_403) as mocked, patch.object(a.time, 'sleep') as sleep:
-            with self.assertRaises(HTTPError) as caught:
-                a.dispatch_input_checks(rules, '/repos/owner/tool', pr)
-            self.assertEqual(caught.exception.code, 403)
-        self.assertEqual(len([c for c in mocked.call_args_list if c.args[1] == 'POST']), 1)
-        sleep.assert_not_called()
+        for code in (403, 422):
+            def fail_non_transient(r, method, endpoint, data=None, *, _code=code):
+                if method == 'POST':
+                    raise HTTPError('u', _code, 'rejected', {}, None)
+                return {'workflow_runs': []}
+            with patch.object(a, 'api', side_effect=fail_non_transient) as mocked, patch.object(a.time, 'sleep') as sleep:
+                with self.assertRaises(HTTPError) as caught:
+                    a.dispatch_input_checks(rules, '/repos/owner/tool', pr)
+                self.assertEqual(caught.exception.code, code)
+            self.assertEqual(len([c for c in mocked.call_args_list if c.args[1] == 'POST']), 1)
+            sleep.assert_not_called()
 
     def test_report_tolerates_disabled_issues_410(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(a.os.environ, {'RUNNER_TEMP': directory}), \
-                patch.object(a, 'attribution', return_value=''), \
-                patch.object(a, 'api', side_effect=HTTPError('u', 410, 'Issues disabled', {}, None)):
+                patch.object(a, 'attribution', return_value=''):
             (Path(directory) / 'version-monitor.json').write_text('{}')
-            a.report({'forge': 'github', 'repository': 'owner/tool'})
+            with patch.object(a, 'api', side_effect=HTTPError('u', 410, 'Issues disabled', {}, None)):
+                a.report({'forge': 'github', 'repository': 'owner/tool'})
+            with patch.object(a, 'api', side_effect=[[], HTTPError('u', 410, 'Issues disabled', {}, None)]):
+                a.report({'forge': 'github', 'repository': 'owner/tool'})
+            for code in (403, 404):
+                with patch.object(a, 'api', side_effect=HTTPError('u', code, 'err', {}, None)), \
+                        self.assertRaises(HTTPError) as caught:
+                    a.report({'forge': 'github', 'repository': 'owner/tool'})
+                self.assertEqual(caught.exception.code, code)
 
 
 class ImportFromDerivation(unittest.TestCase):

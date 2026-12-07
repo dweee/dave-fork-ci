@@ -5,10 +5,7 @@ name: Input and manual version monitoring
   - cron: 17 1,7,13,19 * * *
   workflow_dispatch: {}
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  actions: write
+  contents: read
 concurrency:
   group: scheduled-input-updates
   cancel-in-progress: false
@@ -55,6 +52,9 @@ jobs:
       env:
         AUTOMATION_TOKEN: ${{ secrets.UPDATE_TOKEN || github.token }}
       run: python3 ci/automation-forge.py report
+    permissions:
+      contents: read
+      issues: write
   inputs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

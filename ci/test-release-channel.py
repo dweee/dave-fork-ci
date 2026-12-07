@@ -316,8 +316,10 @@ class InventoryPolicy(unittest.TestCase):
             helper = root / 'ci/release-channel.py'
             digest = hashes['release-channel.py']
             manifest = root / 'ci/channel-tool-hashes.json'
-            manifest.write_text(json.dumps(hashes))
             with patch.object(c, 'ROOT', root):
+                # Absent manifest remains allowed for older consumers and fixtures.
+                self.assertEqual(c.policy()['repository'], 'o/r')
+                manifest.write_text(json.dumps(hashes))
                 self.assertEqual(c.policy()['repository'], 'o/r')
                 helper.write_bytes(b'# tampered helper\n')
                 with self.assertRaisesRegex(ValueError, 'do not match'):
@@ -326,14 +328,36 @@ class InventoryPolicy(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'do not match'):
                     c.policy()
                 helper.write_bytes(b'# clean helper\n')
-                manifest.write_text(json.dumps({}))
-                with self.assertRaisesRegex(ValueError, 'Invalid'):
+                outside = Path(directory) / 'outside.py'
+                outside.write_bytes(b'# clean helper\n')
+                helper.unlink()
+                helper.symlink_to(outside)
+                with self.assertRaisesRegex(ValueError, 'do not match'):
                     c.policy()
+                helper.unlink()
+                helper.write_bytes(b'# clean helper\n')
+                for bad_manifest in (json.dumps({}), json.dumps(['release-channel.py'])):
+                    manifest.write_text(bad_manifest)
+                    with self.assertRaisesRegex(ValueError, 'Invalid'):
+                        c.policy()
                 manifest.write_text(json.dumps({k: v for k, v in hashes.items() if k != 'automation-forge.py'}))
                 with self.assertRaisesRegex(ValueError, 'Incomplete'):
                     c.policy()
-                manifest.write_text(json.dumps(hashes | {'../escape.py': digest}))
-                with self.assertRaisesRegex(ValueError, 'Malformed'):
+                for bad_entry in (hashes | {'../escape.py': digest},
+                                  hashes | {'.': digest},
+                                  hashes | {'..': digest},
+                                  hashes | {'release-channel.py': 'not-hex'}):
+                    manifest.write_text(json.dumps(bad_entry))
+                    with self.assertRaisesRegex(ValueError, 'Malformed'):
+                        c.policy()
+                real_manifest = Path(directory) / 'real-manifest.json'
+                real_manifest.write_text(json.dumps(hashes))
+                manifest.unlink()
+                manifest.symlink_to(real_manifest)
+                with self.assertRaisesRegex(ValueError, 'Invalid'):
+                    c.policy()
+                real_manifest.unlink()
+                with self.assertRaisesRegex(ValueError, 'Invalid'):
                     c.policy()
 
 
