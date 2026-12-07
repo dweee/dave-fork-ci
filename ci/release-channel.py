@@ -321,6 +321,32 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+CORE_TOOL_HASHES = (
+    'caches.json', 'cache-config.py', 'release-channel.py', 'automation-forge.py',
+    'configure-niks3.py', 'push-niks3.py', 'niks3-oidc-token.py', 'install-niks3.sh',
+    'update-inputs.py', 'update-monitor.py',
+)
+
+
+def verify_tool_hashes():
+    """Detect drift between installed ci/ helpers and ci/channel-tool-hashes.json when present."""
+    manifest_path = ROOT / 'ci/channel-tool-hashes.json'
+    if not manifest_path.exists():
+        return
+    recorded = json.loads(manifest_path.read_text())
+    if not isinstance(recorded, dict) or not recorded:
+        raise ValueError('Invalid channel tool hash manifest')
+    if any(name not in recorded for name in CORE_TOOL_HASHES):
+        raise ValueError('Incomplete channel tool hash manifest')
+    for name, expected in recorded.items():
+        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', name)
+                or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)):
+            raise ValueError('Malformed entry in channel tool hash manifest')
+        target = ROOT / 'ci' / name
+        if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+            raise ValueError('Channel helper bytes do not match ci/channel-tool-hashes.json: ' + name)
+
+
 def policy():
     value = json.loads((ROOT / 'ci/channels.json').read_text())
     if (value.get('version') != 1 or (not value.get('targets') and not value.get('excludedSystems')) or
@@ -369,6 +395,7 @@ def policy():
         actual = {t['attribute'] for ts in value['targets'].values() for t in ts}
         if actual != expected:
             raise ValueError('Channel policy does not cover the current package/platform inventory')
+    verify_tool_hashes()
     return value
 
 

@@ -38,6 +38,11 @@ class Blocked(RuntimeError):
         self.deterministic = deterministic
 
 
+class IssuesDisabled(Blocked):
+    """Repository has issues disabled (HTTP 410 Gone)."""
+    pass
+
+
 # What the run was doing, and what it knew, when it stopped. Reported to the issue job.
 PROGRESS = {'step': 'start', 'base': '', 'fingerprint': '', 'upstream': {}}
 
@@ -409,7 +414,10 @@ def failed_before(args, digest):
 
 
 def report(args):
-    sync_report.report(github_call, dict(os.environ, GITHUB_REPOSITORY=args.repository))
+    try:
+        sync_report.report(github_call, dict(os.environ, GITHUB_REPOSITORY=args.repository))
+    except IssuesDisabled:
+        print('Issues are disabled on ' + args.repository + '; skipping issue reporting.')
 
 
 def verify(repo, base, candidate, target, policy):
@@ -458,6 +466,8 @@ def github_call(method, endpoint, payload=None):
         error.close()
         if error.code in (404, 422):
             return None
+        if error.code == 410:
+            raise IssuesDisabled('GitHub API call failed with status 410') from None
         raise Blocked('GitHub API call failed with status ' + str(error.code)) from None
 
 

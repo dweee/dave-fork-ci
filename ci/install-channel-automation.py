@@ -328,28 +328,27 @@ def install(args):
                      "test \"$(readlink -f /proc/$daemon/exe)\" = \"$(readlink -f \"$(command -v nix)\")\"\n"
                      "nix store info --store daemon --json\nprintf 'NIX_REMOTE=daemon\\n' >> \"$GITHUB_ENV\""}]
 
-        intel = "runner.os == 'macOS' && runner.arch == 'X64'"
         common = 'accept-flake-config = false\nmax-jobs = 1\ncores = '+str(cores)+'\n' + CACHE_CONF
         intel_common = 'accept-flake-config = false\nmax-jobs = 1\ncores = 1\n' + CACHE_CONF
+        if runner in ('macos-15-intel', 'macos-13'):
+            # Determinate no longer supports Intel macOS; preserve that native build at one core.
+            return [{'uses': INTEL_DARWIN_INSTALL,
+                     'with': {'nix_version': '2.34.7', 'enable_kvm': False,
+                              'nix_conf': 'experimental-features = nix-command flakes\n'+intel_common}}]
         cleanup_steps = []
         if cleanup:
             cleanup_steps = [{'name': 'Reclaim hosted runner space for Nix', 'uses': HOSTED_CLEANUP,
-                              'if': expr('!('+intel+')'),
                               'with': {'hatchet-protocol': 'cleave',
                                        'root-safe-haven': expr("runner.os == 'Linux' && '16384' || 'auto'"),
                                        'witness-carnage': True}}]
             if runner and runner.startswith('ubuntu-'):
                 common += 'build-dir = /nix/build\n'
         return cleanup_steps + [
-            {'uses': INSTALL, 'if': expr('!('+intel+')'),
+            {'uses': INSTALL,
              'with': {'source-tag': 'v3.24.1', 'summarize': False, 'kvm': False,
                       'extra-conf': 'experimental-features = nix-command flakes parallel-eval\n'
                                     'eval-cores = 2\n'+common}},
-            # Determinate no longer supports Intel macOS; preserve that native build at one core.
-            {'uses': INTEL_DARWIN_INSTALL, 'if': expr(intel),
-             'with': {'nix_version': '2.34.7', 'enable_kvm': False,
-                      'nix_conf': 'experimental-features = nix-command flakes\n'+intel_common}},
-            {'name': 'Check Determinate Nix and daemon', 'if': expr('!('+intel+')'),
+            {'name': 'Check Determinate Nix and daemon',
              'run': "nix --version | grep -F 'Determinate Nix 3.24.1'\nnix store info --store daemon --json"},
         ]
     def job(runner=None, cache=False):
@@ -391,12 +390,14 @@ def install(args):
             previous.unlink()
         if config.get('excludedSystems'):
             checks = job(None if github else 'nix-light')
+            checks['timeout-minutes'] = 30
             checks['steps'] = checkout()+bootstrap(runner=checks['runs-on'])+[{'name': 'Automation regression tests',
                 'run': python('ci/test-release-channel.py')+'\n'+python('ci/test-push-niks3.py')+'\n'+python('ci/test-update-automation.py')+'\n'+python('ci/release-channel.py policy')}]
             write('automation-checks.yml', {'name': 'Automation checks', 'on': {'push': {'branches':[args.branch]},
                 'pull_request':{}, 'workflow_dispatch':{}}, 'permissions':{'contents':'read'}, 'jobs':{'test':checks}})
     if config.get('targets'):
         test = job(None if github else 'nix-light')
+        test['timeout-minutes'] = 30
         test['outputs'] = {'revision': expr('steps.selection.outputs.revision')}
         test['steps'] = checkout()+bootstrap(runner=test['runs-on'])+[
             {'name': 'Regression tests and complete inventory policy', 'run': python('ci/test-release-channel.py')+'\n'+python('ci/test-push-niks3.py')+'\n'+python('ci/test-update-automation.py')+'\n'+python('ci/release-channel.py policy')},
@@ -484,6 +485,7 @@ def install(args):
             proofs[system] = expr('needs.'+key+'.outputs.proof')
             manifests[system] = expr('needs.'+key+'.outputs.retention')
         promoter = job()
+        promoter['timeout-minutes'] = 30
         promoter.update(needs=needed, permissions={'contents': 'write'},
                         **{'if': expr("github.event_name != 'pull_request' && " + trusted_ref)})
         promoter['steps'] = checkout(expr('needs.test.outputs.revision'))+bootstrap(runner=promoter['runs-on'])+[
@@ -528,6 +530,7 @@ def install(args):
         # records a workflow with skipped release jobs as failed even when the
         # test job passed, so release-channels.yml must not trigger on PRs.
         pr_test = copy.deepcopy(test)
+        pr_test.pop('permissions', None)
         pr_test['steps'][-1]['env']['REVISION'] = expr('github.sha')
         # On GitHub the bot-opened update and promotion branches never get pull_request
         # runs without approval, so the controller dispatches this same `test` job.

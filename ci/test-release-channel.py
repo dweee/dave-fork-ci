@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import importlib.util
 import contextlib
 import io
@@ -299,6 +300,41 @@ class InventoryPolicy(unittest.TestCase):
         self.assertEqual(self.policy({'x86_64-linux': ['setup']})['repository'], 'o/r')
         with self.assertRaisesRegex(ValueError, 'Build-only packages must belong'):
             self.policy({'x86_64-linux': ['missing']})
+
+    def test_tool_hash_manifest_rejects_modified_or_missing_helpers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'ci').mkdir()
+            targets = {'x86_64-linux': [{'attribute': 'packages.x86_64-linux.app', 'visibility': 'public'}]}
+            (root/'ci/channels.json').write_text(json.dumps({'version': 1, 'forge': 'github', 'repository': 'o/r',
+                                                             'remote': 'https://github.com/o/r.git', 'targets': targets}))
+            hashes = {}
+            for name in c.CORE_TOOL_HASHES:
+                path = root / 'ci' / name
+                path.write_bytes(b'# clean helper\n')
+                hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            helper = root / 'ci/release-channel.py'
+            digest = hashes['release-channel.py']
+            manifest = root / 'ci/channel-tool-hashes.json'
+            manifest.write_text(json.dumps(hashes))
+            with patch.object(c, 'ROOT', root):
+                self.assertEqual(c.policy()['repository'], 'o/r')
+                helper.write_bytes(b'# tampered helper\n')
+                with self.assertRaisesRegex(ValueError, 'do not match'):
+                    c.policy()
+                helper.unlink()
+                with self.assertRaisesRegex(ValueError, 'do not match'):
+                    c.policy()
+                helper.write_bytes(b'# clean helper\n')
+                manifest.write_text(json.dumps({}))
+                with self.assertRaisesRegex(ValueError, 'Invalid'):
+                    c.policy()
+                manifest.write_text(json.dumps({k: v for k, v in hashes.items() if k != 'automation-forge.py'}))
+                with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                    c.policy()
+                manifest.write_text(json.dumps(hashes | {'../escape.py': digest}))
+                with self.assertRaisesRegex(ValueError, 'Malformed'):
+                    c.policy()
 
 
 class CacheIdentity(unittest.TestCase):

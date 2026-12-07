@@ -283,6 +283,22 @@ class Installer(unittest.TestCase):
             self.install(directory, 'forgejo', existing_ignore='__pycache__/\n*.pyc\n')
             self.assertEqual((Path(directory) / '.gitignore').read_text(), '__pycache__/\n*.pyc\n')
 
+    def test_pull_request_workflows_never_receive_id_token_permissions(self):
+        for forge in ['forgejo', 'github']:
+            with tempfile.TemporaryDirectory() as directory:
+                workflows = self.install(directory, forge)
+            for name, workflow in workflows.items():
+                triggers = workflow.get('on') or {}
+                if 'pull_request' in triggers or 'pull_request_target' in triggers:
+                    self.assertNotIn('id-token', workflow.get('permissions', {}), (forge, name))
+                    for job_name, job in workflow.get('jobs', {}).items():
+                        self.assertNotIn('id-token', job.get('permissions', {}), (forge, name, job_name))
+
+    def test_controller_helper_hashes_match_manifest(self):
+        self.assertTrue((ROOT / 'ci/channel-tool-hashes.json').is_file())
+        with patch.object(channel, 'ROOT', ROOT):
+            channel.verify_tool_hashes()
+
 
 if __name__ == '__main__':
     unittest.main()
