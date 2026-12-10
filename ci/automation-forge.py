@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Publish one update PR or maintain one monitoring issue on the owning forge."""
 import argparse
+import datetime
+import http.client
 import importlib.util
 import json
 import os
@@ -53,13 +55,16 @@ def failure_detail(error):
 # Idempotent reads are retried after transport failures; writes are never retried.
 API_RETRY_DELAYS = (5, 20)
 API_RETRY_STATUS = {502, 503, 504}
-INPUT_CHECK_TIMEOUT = 1800
+AUTOMATION_ACTOR = 'github-actions[bot]'
+INPUT_RUN_GRACE = 6 * 3600
+MERGED_RECONCILE_WINDOW = 7 * 86400
 
 
 def transient_api_failure(error):
     if isinstance(error, HTTPError):
         return error.code in API_RETRY_STATUS
-    return isinstance(error, (URLError, socket.timeout, TimeoutError, ConnectionError))
+    return isinstance(error, (URLError, socket.timeout, TimeoutError, ConnectionError,
+                              http.client.IncompleteRead, http.client.RemoteDisconnected))
 
 
 def api(rules, method, endpoint, data=None, *, token=None):
@@ -154,30 +159,69 @@ def input_pr(rules, pr):
             and pr.get('head', {}).get('repo', {}).get('full_name', '').lower() == rules['repository'].lower())
 
 
+def automation_logins(rules):
+    """Identities whose dispatched runs count: the workflow token, or the UPDATE_TOKEN account."""
+    logins = {AUTOMATION_ACTOR}
+    token, status = os.environ.get('AUTOMATION_TOKEN', ''), os.environ.get('AUTOMATION_STATUS_TOKEN', '')
+    if token and status and token != status:
+        try:
+            login = (api(rules, 'GET', '/user') or {}).get('login')
+        except HTTPError as error:
+            error.close()
+            login = None
+        if login:
+            logins.add(login)
+    return logins
+
+
+def run_by_automation(run, logins):
+    actors = [(run.get(key) or {}).get('login') for key in ('triggering_actor', 'actor') if run.get(key)]
+    return bool(actors) and all(actor in logins for actor in actors)
+
+
+def automation_runs(rules, prefix, workflow, head, branch, logins):
+    """Dispatched runs by the automation identity on exactly `head`/`branch`, newest first.
+
+    Runs by anyone else (a human dispatch, a pull_request run) never count.
+    """
+    endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
+                + '&branch=' + branch + '&event=workflow_dispatch&per_page=50')
+    runs = (api(rules, 'GET', endpoint) or {}).get('workflow_runs') or []
+    mine = [run for run in runs if run.get('head_sha') == head and run.get('head_branch') == branch
+            and run.get('event') == 'workflow_dispatch' and run_by_automation(run, logins)]
+    return sorted(mine, key=lambda run: run.get('id', 0), reverse=True)
+
+
+def input_workflows(rules):
+    configured = list(rules.get('inputCheckWorkflows') or [])
+    for workflow in configured + [PR_CHECKS]:
+        if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
+            raise ValueError('Invalid input check workflow')
+    return configured, configured + ([] if PR_CHECKS in configured else [PR_CHECKS])
+
+
 def dispatch_input_checks(rules, prefix, pr):
     if rules['forge'] != 'github':
         return
     branch, sha = pr['head']['ref'], pr['head']['sha']
-    configured = rules.get('inputCheckWorkflows', [])
+    configured, workflows = input_workflows(rules)
+    logins = automation_logins(rules)
     # A bot-authored pull_request run requires approval. Dispatch the same
-    # checks on the exact update branch without waiting for that approval.
+    # checks on the exact update branch without waiting for that approval. Only
+    # a run dispatched by the automation identity suppresses a dispatch.
     pr_checks = False
-    for workflow in configured + ([] if PR_CHECKS in configured else [PR_CHECKS]):
-        if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
-            raise ValueError('Invalid input check workflow')
+    for workflow in workflows:
         endpoint = prefix + '/actions/workflows/' + workflow
-        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=1' + ('&event=workflow_dispatch' if workflow == PR_CHECKS else '')
         try:
             delays = iter(API_RETRY_DELAYS)
             while True:
-                runs = api(rules, 'GET', runs_endpoint)
-                if runs.get('workflow_runs'):
+                if automation_runs(rules, prefix, workflow, sha, branch, logins):
                     break
                 phase('dispatch-input-checks')
                 try:
                     api(rules, 'POST', endpoint + '/dispatches', {'ref': branch})
                     break
-                except (HTTPError, URLError, OSError) as error:
+                except (HTTPError, URLError, OSError, http.client.HTTPException) as error:
                     delay = next(delays, None)
                     if delay is None or not transient_api_failure(error):
                         raise
@@ -197,7 +241,7 @@ def dispatch_input_checks(rules, prefix, pr):
     return pr_checks
 
 
-def publish_input_status(rules, prefix, number, head, *, timeout=1800):
+def publish_input_status(rules, prefix, number, head, *, timeout=1800, logins=None):
     # A dispatched check run is not a PR check for branch rulesets. Bridge the
     # reviewed workflow's result using the Actions token that owns the context.
     token = os.environ.get('AUTOMATION_STATUS_TOKEN')
@@ -211,7 +255,8 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
         runs = api(rules, 'GET', endpoint)['workflow_runs']
         run = next((run for run in runs if run.get('head_sha') == head
                     and run.get('head_branch') == INPUT_BRANCH
-                    and run.get('event') == 'workflow_dispatch'), None)
+                    and run.get('event') == 'workflow_dispatch'
+                    and (logins is None or run_by_automation(run, logins))), None)
         if run and run.get('status') == 'completed':
             break
         if time.monotonic() >= deadline:
@@ -360,7 +405,19 @@ def proposes_staged_pins(head):
 
 
 def checks_still_running(rules, prefix, head):
-    if rules['forge'] != 'forgejo':
+    if rules['forge'] == 'github':
+        # Leave the candidate alone while any automation run for its head is
+        # still going, so a result is not discarded; after INPUT_RUN_GRACE the
+        # update proceeds regardless.
+        age = time.time() - int(channel.run('git', 'show', '-s', '--format=%ct', head))
+        if age >= INPUT_RUN_GRACE:
+            return False
+        phase('read-input-checks')
+        logins = automation_logins(rules)
+        for workflow in input_workflows(rules)[1]:
+            runs = automation_runs(rules, prefix, workflow, head, INPUT_BRANCH, logins)
+            if runs and runs[0].get('status') != 'completed':
+                return True
         return False
     phase('read-input-checks')
     state = (api(rules, 'GET', prefix + '/commits/' + head + '/status') or {}).get('state')
@@ -370,8 +427,8 @@ def checks_still_running(rules, prefix, head):
 
 def schedule_input_merge(rules, prefix, pr):
     # Forgejo schedules a squash merge for when the required checks pass.
-    # GitHub has no scheduled merge here: merge_input_pr() merges directly once
-    # the required `test` status is published on the exact head. Pin-only changes
+    # GitHub has no scheduled merge here: settle_input_pr() merges directly on a later
+    # run once every configured native check passed on the exact head. Pin-only changes
     # still have to pass the required PR checks, and channel promotion still gates hosts.
     if rules['forge'] != 'forgejo' or rules.get('inputAutoMerge') is False:
         return
@@ -390,84 +447,15 @@ def schedule_input_merge(rules, prefix, pr):
     print('Update PR ' + str(pr['number']) + ' merges when its required checks pass')
 
 
-def wait_input_checks(rules, prefix, head, *, timeout=None):
-    """True once every configured native check workflow passed on exactly `head`.
-
-    No configured workflow means no native build gate, so nothing is merged.
-    """
-    configured = list(rules.get('inputCheckWorkflows') or [])
-    if not configured:
-        print('No native build workflow is configured (inputCheckWorkflows); the update PR awaits review')
-        return False
-    deadline = time.monotonic() + (INPUT_CHECK_TIMEOUT if timeout is None else timeout)
-    phase('wait-native-input-checks')
-    for workflow in configured + ([] if PR_CHECKS in configured else [PR_CHECKS]):
-        if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
-            raise ValueError('Invalid input check workflow')
-        endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
-                    + '&branch=' + INPUT_BRANCH + '&per_page=20')
-        while True:
-            runs = api(rules, 'GET', endpoint).get('workflow_runs') or []
-            run = next((r for r in runs if r.get('head_sha') == head and r.get('head_branch') == INPUT_BRANCH), None)
-            if run and run.get('status') == 'completed':
-                break
-            if time.monotonic() >= deadline:
-                print('Not merging: ' + workflow + (' did not finish' if run else ' has no run') +
-                      ' on ' + head + ' before the timeout')
-                return False
-            time.sleep(20)
-        if run.get('conclusion') != 'success':
-            print('Not merging: ' + workflow + ' concluded ' + str(run.get('conclusion')) + ' on ' + head)
-            return False
-    return True
-
-
-def merge_input_pr(rules, prefix, pr, head):
-    """GitHub: merge the update PR once every native check passed on exactly `head`.
-
-    The merge and the release dispatch use the workflow token (the one that owns
-    the `test` status), never the possibly admin-owned AUTOMATION_TOKEN, so the
-    ruleset's bypass is not inherited.
-    """
-    if rules['forge'] != 'github' or rules.get('inputAutoMerge') is False:
-        return
-    number = str(pr['number'])
-    token = os.environ.get('AUTOMATION_STATUS_TOKEN')
-    if not token:
-        print('Not merging update PR ' + number + ': the workflow token is not available')
-        return
-    if not wait_input_checks(rules, prefix, head):
-        return
-    phase('revalidate-input-pr')
-    live = api(rules, 'GET', prefix + '/pulls/' + number)
-    if (live.get('state') != 'open' or not input_pr(rules, live)
-            or live.get('base', {}).get('ref') != rules['branch']
-            or live.get('head', {}).get('sha') != head):
-        print('Not merging update PR ' + number + ': it was closed, retargeted or its head moved')
-        return
-    phase('merge-input-pr')
-    merged = None
+def timestamp(value):
     try:
-        api(rules, 'PUT', prefix + '/pulls/' + number + '/merge', {'merge_method': 'merge', 'sha': head}, token=token)
-    except HTTPError as error:
-        error.close()
-        if error.code == 405:
-            print('Update PR ' + number + ' is not mergeable or is blocked by repository rules; it awaits review')
-            return
-        if error.code == 409:
-            print('Update PR ' + number + ' head moved before the merge; a later run will merge it')
-            return
-        if not transient_api_failure(error):
-            raise
-        merged = merge_outcome(rules, prefix, number, error)
-    except (URLError, OSError) as error:
-        if not transient_api_failure(error):
-            raise
-        merged = merge_outcome(rules, prefix, number, error)
-    print('Merged update PR ' + number + ' at verified head ' + head +
-          (' as ' + merged if merged else ''))
-    # A merge made with the workflow token does not trigger push workflows, so
-    # start the release build for the new pins explicitly (dispatch is exempt).
+        return datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def dispatch_release_channels(rules, prefix, token):
+    """Start the release build for the base branch; a merge by the workflow token triggers no push workflow."""
     phase('dispatch-release-channels')
     delays = iter(API_RETRY_DELAYS)
     while True:
@@ -475,7 +463,7 @@ def merge_input_pr(rules, prefix, pr, head):
             api(rules, 'POST', prefix + '/actions/workflows/release-channels.yml/dispatches',
                 {'ref': rules['branch']}, token=token)
             break
-        except (HTTPError, URLError, OSError) as error:
+        except (HTTPError, URLError, OSError, http.client.HTTPException) as error:
             if isinstance(error, HTTPError):
                 error.close()
                 if error.code in (404, 422):
@@ -491,6 +479,32 @@ def merge_input_pr(rules, prefix, pr, head):
     print('Dispatched release-channels.yml on ' + rules['branch'])
 
 
+def reconcile_release_dispatch(rules, prefix, token):
+    """Dispatch the release build for a recently merged update PR whose dispatch was lost."""
+    phase('reconcile-release-dispatch')
+    closed = api(rules, 'GET', prefix + '/pulls?state=closed&sort=updated&direction=desc&per_page=30') or []
+    cutoff = time.time() - MERGED_RECONCILE_WINDOW
+    merged = [(timestamp(pr.get('merged_at')), pr) for pr in closed
+              if timestamp(pr.get('merged_at')) and timestamp(pr['merged_at']) >= cutoff and input_pr(rules, pr)
+              and re.fullmatch(r'[a-f0-9]{40}', pr.get('merge_commit_sha') or '')]
+    if not merged:
+        return
+    when, pr = max(merged, key=lambda item: item[0])
+    try:
+        runs = (api(rules, 'GET', prefix + '/actions/workflows/release-channels.yml/runs?per_page=50') or {}).get('workflow_runs') or []
+    except HTTPError as error:
+        error.close()
+        if error.code in (404, 422):
+            return
+        raise
+    # A run on the merge commit, or any run created after the merge, builds the merged pins.
+    if any(run.get('head_sha') == pr['merge_commit_sha'] or (timestamp(run.get('created_at')) or 0) >= when
+           for run in runs):
+        return
+    print('No release-channels.yml run followed merged update PR ' + str(pr['number']))
+    dispatch_release_channels(rules, prefix, token)
+
+
 def merge_outcome(rules, prefix, number, error):
     """After an ambiguous merge response, the merge commit if it landed; otherwise re-raise."""
     live = api(rules, 'GET', prefix + '/pulls/' + number)
@@ -499,7 +513,82 @@ def merge_outcome(rules, prefix, number, error):
     raise error
 
 
+def settle_input_pr(rules, prefix):
+    """GitHub, at the start of each updater run: merge the open update PR if its checks passed.
+
+    The PR's checks were dispatched by an earlier run. The merge uses the workflow
+    token (never the possibly admin-owned UPDATE_TOKEN) and the head SHA guard.
+    Residual race, same as a human merge: the base may move between the final read
+    and the merge, which the repository ruleset must tolerate.
+    Returns True if the PR was merged.
+    """
+    if rules['forge'] != 'github':
+        return False
+    token = os.environ.get('AUTOMATION_STATUS_TOKEN')
+    if not token:
+        print('Not settling update PRs: the workflow token is not available')
+        return False
+    reconcile_release_dispatch(rules, prefix, token)
+    if rules.get('inputAutoMerge') is False:
+        return False
+    phase('find-mergeable-input-pr')
+    pr = next((p for p in open_input_prs(rules, prefix)
+               if p.get('head', {}).get('ref') == INPUT_BRANCH and input_pr(rules, p)), None)
+    if not pr:
+        return False
+    number, head = str(pr['number']), pr.get('head', {}).get('sha', '')
+    configured, workflows = input_workflows(rules)
+    if not [w for w in configured if w != PR_CHECKS]:
+        print('Not merging update PR ' + number + ': no native build workflow is configured (inputCheckWorkflows); it awaits review')
+        return False
+    logins = automation_logins(rules)
+    phase('read-native-input-checks')
+    for workflow in workflows:
+        runs = automation_runs(rules, prefix, workflow, head, INPUT_BRANCH, logins)
+        if not runs:
+            print('Leaving update PR ' + number + ': no automation run of ' + workflow + ' on ' + head + ' yet')
+            return False
+        if runs[0].get('status') != 'completed':
+            print('Leaving update PR ' + number + ': ' + workflow + ' is still running on ' + head)
+            return False
+        if runs[0].get('conclusion') != 'success':
+            print('Leaving update PR ' + number + ': ' + workflow + ' concluded ' + str(runs[0].get('conclusion')) + ' on ' + head)
+            return False
+    if not publish_input_status(rules, prefix, pr['number'], head, timeout=0, logins=logins):
+        print('Leaving update PR ' + number + ': the required check was not published on ' + head)
+        return False
+    phase('revalidate-input-pr')
+    live = api(rules, 'GET', prefix + '/pulls/' + number)
+    if (live.get('state') != 'open' or not input_pr(rules, live)
+            or live.get('base', {}).get('ref') != rules['branch']
+            or live.get('head', {}).get('sha') != head):
+        print('Not merging update PR ' + number + ': it was closed, retargeted or its head moved')
+        return False
+    phase('merge-input-pr')
+    merged = None
+    try:
+        api(rules, 'PUT', prefix + '/pulls/' + number + '/merge', {'merge_method': 'merge', 'sha': head}, token=token)
+    except (HTTPError, URLError, OSError, http.client.HTTPException) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+            if error.code == 405:
+                print('Update PR ' + number + ' is not mergeable or is blocked by repository rules; it awaits review')
+                return False
+            if error.code == 409:
+                print('Update PR ' + number + ' head moved before the merge; a later run will merge it')
+                return False
+        if not transient_api_failure(error):
+            raise
+        merged = merge_outcome(rules, prefix, number, error)
+    print('Merged update PR ' + number + ' at verified head ' + head + (' as ' + merged if merged else ''))
+    dispatch_release_channels(rules, prefix, token)
+    return True
+
+
 def inputs(rules):
+    prefix = '/repos/' + rules['repository']
+    if settle_input_pr(rules, prefix):
+        return
     phase('inspect-input-diff')
     changed = channel.run('git', 'diff', '--name-only', '--', *INPUT_FILES)
     if not changed:
@@ -510,7 +599,6 @@ def inputs(rules):
     channel.run('git', 'add', '--', *names)
     tree = channel.run('git', 'write-tree')
     base = channel.run('git', 'rev-parse', 'HEAD^{commit}')
-    prefix = '/repos/' + rules['repository']
     phase('find-existing-input-pr')
     prs = open_input_prs(rules, prefix)
     current = next((p for p in prs if p.get('head', {}).get('ref') == INPUT_BRANCH and input_pr(rules, p)), None)
@@ -555,15 +643,9 @@ def inputs(rules):
                                                        'head': INPUT_BRANCH, 'base': rules['branch'], 'body': body})
         print(current.get('html_url', 'Created input update PR'))
     # The listed PR head predates a push made by this run.
-    published = False
-    if dispatch_input_checks(rules, prefix, {'head': {'ref': INPUT_BRANCH, 'sha': head}}):
-        published = publish_input_status(rules, prefix, current['number'], head)
+    # GitHub merges on a later run, once these dispatched checks have passed.
+    dispatch_input_checks(rules, prefix, {'head': {'ref': INPUT_BRANCH, 'sha': head}})
     schedule_input_merge(rules, prefix, current)
-    if rules['forge'] == 'github' and rules.get('inputAutoMerge') is not False:
-        if published:
-            merge_input_pr(rules, prefix, current, head)
-        else:
-            print('Not merging update PR ' + str(current['number']) + ': the required check was not published on ' + head)
     consolidate_input_prs(rules, prefix, prs, current, head)
 
 

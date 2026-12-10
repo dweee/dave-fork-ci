@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import importlib.util
 from contextlib import redirect_stderr, redirect_stdout
+import http.client
+import datetime
 import io
 from pathlib import Path
 import json
@@ -222,7 +224,7 @@ class ApiRetries(unittest.TestCase):
             None,
             {'workflow_runs': []},
             TimeoutError('timed out'),
-            {'workflow_runs': [{'id': 42}]},
+            {'workflow_runs': [{'id': 42, 'head_sha': 'a' * 40, 'head_branch': 'automation/input-updates', 'event': 'workflow_dispatch', 'triggering_actor': {'login': 'github-actions[bot]'}}]},
         ]
         def fake_api(r, method, endpoint, data=None):
             calls.append((method, endpoint))
@@ -388,9 +390,10 @@ class FakeForge:
         self.repository, self.prs, self.calls, self.status, self.merge_error = repository, [], [], 'success', None
         self.put_error = self.release_error = None
         self.tokens, self.runs, self.workflow_conclusion, self.after_status = [], {}, {}, None
-        self.put_lost = self.merged = False
+        self.put_lost = None
         self.workflow_status = {}
         self.release_failures = 0
+        self.foreign, self.materialized, self.run_ids = [], False, 1000
         self.changed_heads = {}
 
     def pr(self, number, ref, files=('flake.lock',), sha=None):
@@ -399,25 +402,54 @@ class FakeForge:
         self.prs.append(value)
         return value
 
+    def add_run(self, workflow, head, *, branch=a.INPUT_BRANCH, actor='github-actions[bot]', event='workflow_dispatch',
+                status='completed', conclusion='success'):
+        self.run_ids += 1
+        run = {'id': self.run_ids, 'head_sha': head, 'head_branch': branch, 'event': event, 'status': status,
+               'conclusion': conclusion, 'triggering_actor': {'login': actor}, 'actor': {'login': actor},
+               'created_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+        self.runs.setdefault(workflow, []).append(run)
+        return run
+
+    def materialize(self, rules):
+        # Runs by other people or events that exist for the update head before the automation looks.
+        if self.materialized or not self.foreign:
+            return
+        self.materialized = True
+        head = git(Path(rules['remote']), 'rev-parse', 'refs/heads/' + a.INPUT_BRANCH)
+        for workflow, actor, event in self.foreign:
+            self.add_run(workflow, head, actor=actor, event=event)
+
     def __call__(self, rules, method, endpoint, data=None, *, token=None):
         self.calls.append((method, endpoint, data))
         self.tokens.append(token)
         prefix = '/repos/' + self.repository
         if method == 'GET' and '/actions/workflows/' in endpoint and '/runs?' in endpoint:
             workflow = endpoint.split('/actions/workflows/')[1].split('/')[0]
-            head = endpoint.split('head_sha=')[1].split('&')[0]
-            return {'workflow_runs': [r for r in self.runs.get(workflow, []) if r['head_sha'] == head]}
+            self.materialize(rules)
+            runs = self.runs.get(workflow, [])
+            if 'head_sha=' in endpoint:
+                head = endpoint.split('head_sha=')[1].split('&')[0]
+                runs = [r for r in runs if r['head_sha'] == head]
+            return {'workflow_runs': json.loads(json.dumps(sorted(runs, key=lambda r: -r['id'])))}
         if method == 'GET' and '/actions/runs/' in endpoint and endpoint.endswith('/jobs'):
             run = next(r for runs in self.runs.values() for r in runs if '/runs/' + str(r['id']) + '/' in endpoint)
             return {'jobs': [{'name': 'test', 'head_sha': run['head_sha'], 'conclusion': run['conclusion']}]}
-        if method == 'POST' and '/actions/workflows/' in endpoint and endpoint.endswith('/dispatches') \
-                and 'release-channels.yml' not in endpoint:
+        if method == 'POST' and '/actions/workflows/' in endpoint and endpoint.endswith('/dispatches'):
             workflow = endpoint.split('/actions/workflows/')[1].split('/')[0]
-            head = git(Path(rules['remote']), 'rev-parse', 'refs/heads/' + a.INPUT_BRANCH)
-            self.runs.setdefault(workflow, []).append({
-                'id': 1000 + sum(map(len, self.runs.values())), 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
-                'event': 'workflow_dispatch', 'status': self.workflow_status.get(workflow, 'completed'),
-                'conclusion': self.workflow_conclusion.get(workflow, 'success')})
+            if workflow == 'release-channels.yml':
+                if self.release_failures:
+                    self.release_failures -= 1
+                    raise HTTPError('u', 503, 'm', None, None)
+                if self.release_error:
+                    raise HTTPError('u', self.release_error, 'm', None, None)
+                self.add_run(workflow, git(Path(rules['remote']), 'rev-parse', 'refs/heads/main'), branch='main',
+                             actor='github-actions[bot]')
+                return None
+            self.add_run(workflow, git(Path(rules['remote']), 'rev-parse', 'refs/heads/' + a.INPUT_BRANCH),
+                         actor='flakey-updater' if token is None else 'github-actions[bot]',
+                         status=self.workflow_status.get(workflow, 'completed'),
+                         conclusion=self.workflow_conclusion.get(workflow, 'success'))
             return None
         if method == 'POST' and '/statuses/' in endpoint:
             if self.after_status:
@@ -425,6 +457,8 @@ class FakeForge:
             return None
         if method == 'GET' and endpoint == '/user':
             return {'login': 'flakey-updater'}
+        if method == 'GET' and endpoint.startswith(prefix + '/pulls?state=closed'):
+            return json.loads(json.dumps([p for p in self.prs if p.get('state') == 'closed']))
         if method == 'GET' and endpoint.startswith(prefix + '/pulls?'):
             for pr in self.prs:
                 if pr['head']['ref'] == a.INPUT_BRANCH:
@@ -441,17 +475,13 @@ class FakeForge:
         if method == 'PUT' and endpoint.endswith('/merge'):
             if self.put_error:
                 raise HTTPError('u', self.put_error, 'm', None, None)
-            self.merged = True
+            number = int(endpoint.split('/pulls/')[1].split('/')[0])
+            stored = next(p for p in self.prs if p['number'] == number)
+            stored.update(state='closed', merged=True, merge_commit_sha='c' * 40,
+                          merged_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
             if self.put_lost:
-                raise URLError('timed out')
+                raise self.put_lost
             return {'merged': True}
-        if method == 'POST' and endpoint.endswith('/release-channels.yml/dispatches'):
-            if self.release_failures:
-                self.release_failures -= 1
-                raise HTTPError('u', 503, 'm', None, None)
-            if self.release_error:
-                raise HTTPError('u', self.release_error, 'm', None, None)
-            return None
         if method == 'POST' and endpoint.endswith('/merge'):
             if self.merge_error:
                 raise HTTPError('u', self.merge_error, 'm', None, None)
@@ -474,8 +504,6 @@ class FakeForge:
                 pr['head']['sha'] = git(Path(rules['remote']), 'rev-parse', 'refs/heads/' + a.INPUT_BRANCH)
             if number in self.changed_heads:
                 pr['head']['sha'] = self.changed_heads[number]
-            if self.merged:
-                pr.update(state='closed', merged=True, merge_commit_sha='c' * 40)
             return pr
         if method == 'PATCH':
             number = int(endpoint.rsplit('/', 1)[1])
@@ -683,82 +711,140 @@ class InputUpdatePR(unittest.TestCase):
         self.publish(1, inputAutoMerge=False)
         self.assertEqual(self.forge.made('POST', '/merge'), [])
         self.forge = FakeForge()
-        with patch.object(a, 'attribution', return_value=''), patch.object(a, 'publish_input_status', return_value=False) as status:
+        with patch.object(a, 'attribution', return_value=''):
             self.publish(2, forge='github')
-        status.assert_called_once_with(dict(self.rules, forge='github'), '/repos/o/r', self.forge.prs[0]['number'], self.branch())
         self.assertEqual(self.forge.made('POST', '/merge'), [])
         runs = [c for c in self.forge.calls if '/actions/workflows/pr-checks.yml/runs?head_sha=' + self.branch() in c[1]]
         self.assertEqual(len(runs), 1)
         self.assertEqual(self.forge.made('POST', '/dispatches')[0][2], {'ref': a.INPUT_BRANCH})
 
-    def github(self, **rules):
+    def github(self, pin=1, **rules):
+        """One updater run on GitHub with both the UPDATE_TOKEN and the workflow token present."""
         rules.setdefault('inputCheckWorkflows', ['build.yml'])
         with patch.object(a, 'attribution', return_value=''), patch.object(a.time, 'sleep'), \
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'status-token'}):
-            return self.publish(1, forge='github', **rules)
+            return self.publish(pin, forge='github', **rules)
 
-    def merged_pr_calls(self):
+    def puts(self):
         return self.forge.made('PUT', '/merge')
 
-    def test_github_merges_after_every_native_check_with_the_workflow_token(self):
-        output = self.github(inputCheckWorkflows=['build.yml', 'other.yml'])
-        puts = self.merged_pr_calls()
-        self.assertEqual(len(puts), 1)
-        self.assertEqual(puts[0][1], '/repos/o/r/pulls/' + str(self.forge.prs[0]['number']) + '/merge')
-        self.assertEqual(puts[0][2], {'merge_method': 'merge', 'sha': self.branch()})
-        self.assertEqual(self.forge.made('POST', '/merge'), [])
-        # The real status publication ran, then every native workflow was waited for.
-        self.assertEqual(len(self.forge.made('POST', '/statuses/' + self.branch())), 1)
+    def releases(self):
+        return self.forge.made('POST', '/release-channels.yml/dispatches')
+
+    def index(self, call):
+        return next(i for i, c in enumerate(self.forge.calls) if c is call)
+
+    def test_github_run_one_only_dispatches_and_run_two_merges_with_the_workflow_token(self):
+        self.github(inputCheckWorkflows=['build.yml', 'other.yml'])
+        self.assertEqual(self.puts(), [])
         for workflow in ('build.yml', 'other.yml', 'pr-checks.yml'):
             self.assertEqual(len(self.forge.runs[workflow]), 1)
-        # Merge and release dispatch use the workflow token, never AUTOMATION_TOKEN.
-        release = self.forge.made('POST', '/release-channels.yml/dispatches')
+        self.assertEqual(self.forge.made('POST', '/statuses/' + self.branch()), [])
+        head = self.branch()
+        output = self.github(inputCheckWorkflows=['build.yml', 'other.yml'])
+        puts = self.puts()
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][1], '/repos/o/r/pulls/' + str(self.forge.prs[0]['number']) + '/merge')
+        self.assertEqual(puts[0][2], {'merge_method': 'merge', 'sha': head})
+        self.assertEqual(self.forge.made('POST', '/merge'), [])
+        self.assertEqual(len(self.forge.made('POST', '/statuses/' + head)), 1)
+        # Nothing was dispatched twice, and the merge and release dispatch use the workflow token.
+        for workflow in ('build.yml', 'other.yml', 'pr-checks.yml'):
+            self.assertEqual(len(self.forge.runs[workflow]), 1)
+        release = self.releases()
         self.assertEqual([c[2] for c in release], [{'ref': 'main'}])
-        index = lambda call: next(i for i, c in enumerate(self.forge.calls) if c is call)
-        self.assertEqual(self.forge.tokens[index(puts[0])], 'status-token')
-        self.assertEqual(self.forge.tokens[index(release[0])], 'status-token')
-        self.assertLess(index(puts[0]), index(release[0]))
+        self.assertEqual(self.forge.tokens[self.index(puts[0])], 'status-token')
+        self.assertEqual(self.forge.tokens[self.index(release[0])], 'status-token')
+        self.assertLess(self.index(puts[0]), self.index(release[0]))
         self.assertIn('Merged update PR', output)
 
-    def test_github_without_a_status_token_does_not_merge(self):
-        with patch.dict(a.os.environ, {}, clear=False):
-            a.os.environ.pop('AUTOMATION_STATUS_TOKEN', None)
-            with patch.object(a, 'attribution', return_value=''), patch.object(a, 'publish_input_status', return_value=True):
-                output = self.publish(1, forge='github', inputCheckWorkflows=['build.yml'])
-        self.assertEqual(self.merged_pr_calls(), [])
-        self.assertIn('workflow token is not available', output)
+    def test_github_runs_by_other_people_or_events_neither_gate_nor_suppress_dispatch(self):
+        self.forge.foreign = [(w, 'someone', 'workflow_dispatch') for w in ('build.yml', 'pr-checks.yml')] + \
+                             [(w, 'github-actions[bot]', 'pull_request') for w in ('build.yml', 'pr-checks.yml')]
+        self.github()
+        for workflow in ('build.yml', 'pr-checks.yml'):
+            self.assertEqual(len(self.forge.made('POST', '/' + workflow + '/dispatches')), 1)
+        # The automation's own runs are still going; the finished foreign successes must not stand in.
+        for run in (r for w in ('build.yml', 'pr-checks.yml') for r in self.forge.runs[w]
+                    if r['triggering_actor']['login'] == 'flakey-updater'):
+            run.update(status='in_progress', conclusion=None)
+        output = self.github()
+        self.assertEqual(self.puts(), [])
+        self.assertIn('is still running', output)
 
-    def test_github_does_not_merge_without_a_published_status(self):
-        with patch.object(a, 'publish_input_status', return_value=False):
-            output = self.github()
-        self.assertEqual(self.merged_pr_calls(), [])
-        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
-        self.assertIn('required check was not published', output)
+    def test_github_the_latest_automation_run_decides(self):
+        self.github()
+        head = self.branch()
+        for workflow in ('build.yml', 'pr-checks.yml'):
+            self.forge.add_run(workflow, head, actor='flakey-updater', conclusion='failure')  # newer failure
+        self.assertIn('concluded failure', self.github())
+        self.assertEqual(self.puts(), [])
+        for workflow in ('build.yml', 'pr-checks.yml'):
+            self.forge.add_run(workflow, head, actor='flakey-updater')  # newer success
+        self.github()
+        self.assertEqual(len(self.puts()), 1)
 
-    def test_github_without_native_check_workflows_never_merges(self):
-        for configured in ([], None):
+    def test_github_native_failure_in_progress_or_missing_blocks_the_merge(self):
+        for conclusion, status, text in (('failure', 'completed', 'build.yml concluded failure'),
+                                         ('cancelled', 'completed', 'build.yml concluded cancelled'),
+                                         (None, 'in_progress', 'build.yml is still running')):
+            self.setUp()
+            self.forge.workflow_conclusion['build.yml'] = conclusion
+            self.forge.workflow_status['build.yml'] = status
+            self.github()
+            self.assertIn(text, self.github())
+            self.assertEqual(self.puts(), [])
+            self.assertEqual(self.releases(), [])
+        self.setUp()
+        self.github()
+        self.forge.runs['build.yml'].clear()
+        self.assertIn('no automation run of build.yml', self.github())
+        self.assertEqual(self.puts(), [])
+
+    def test_github_pr_checks_alone_never_merges(self):
+        for configured in (['pr-checks.yml'], [], None):
             self.setUp()
             rules = {} if configured is None else {'inputCheckWorkflows': configured}
             with patch.object(a, 'attribution', return_value=''), patch.object(a.time, 'sleep'), \
                     patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'status-token'}):
+                self.publish(1, forge='github', **rules)
                 output = self.publish(1, forge='github', **rules)
-            self.assertEqual(self.merged_pr_calls(), [])
-            self.assertIn('No native build workflow is configured', output)
+            self.assertEqual(self.puts(), [])
+            self.assertIn('no native build workflow is configured', output)
 
-    def test_github_native_workflow_failure_or_timeout_blocks_the_merge(self):
-        for conclusion, status, text in (('failure', 'completed', 'build.yml concluded failure'),
-                                         ('cancelled', 'completed', 'build.yml concluded cancelled'),
-                                         (None, 'in_progress', 'build.yml did not finish')):
-            self.setUp()
-            self.forge.workflow_conclusion['build.yml'] = conclusion
-            self.forge.workflow_status['build.yml'] = status
-            with patch.object(a, 'INPUT_CHECK_TIMEOUT', 0):
-                output = self.github()
-            self.assertIn(text, output)
-            self.assertEqual(self.merged_pr_calls(), [])
-            self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+    def test_github_without_a_workflow_token_does_not_merge(self):
+        with patch.object(a, 'attribution', return_value=''):
+            self.publish(1, forge='github', inputCheckWorkflows=['build.yml'])
+            output = self.publish(1, forge='github', inputCheckWorkflows=['build.yml'])
+        self.assertEqual(self.puts(), [])
+        self.assertIn('workflow token is not available', output)
 
-    def test_github_retarget_or_moved_head_after_the_status_blocks_the_merge(self):
+    def test_github_running_checks_keep_the_candidate_until_the_grace_ends(self):
+        self.forge.workflow_status['build.yml'] = 'in_progress'
+        self.github(1)
+        first = self.branch()
+        self.assertIn('to finish its checks', self.github(2))
+        self.assertEqual(self.branch(), first)
+        self.assertEqual(self.puts(), [])
+        later = a.time.time() + a.INPUT_RUN_GRACE + 60
+        with patch.object(a.time, 'time', return_value=later):
+            self.github(2)
+        self.assertNotEqual(self.branch(), first)
+        # Finished runs never hold a candidate back.
+        self.setUp()
+        self.github(1)
+        for run in self.forge.runs['build.yml']:
+            run.update(conclusion='failure')
+        first = self.branch()
+        self.github(2)
+        self.assertNotEqual(self.branch(), first)
+
+    def test_github_auto_merge_can_be_disabled(self):
+        self.github(inputAutoMerge=False)
+        self.github(inputAutoMerge=False)
+        self.assertEqual(self.puts(), [])
+
+    def test_github_retarget_moved_head_or_closed_pr_before_the_merge_blocks_it(self):
         def retarget():
             self.forge.prs[0]['base']['ref'] = 'other'
         def move():
@@ -767,57 +853,107 @@ class InputUpdatePR(unittest.TestCase):
             self.forge.prs[0]['state'] = 'closed'
         for hook in (retarget, move, close):
             self.setUp()
+            self.github()
             self.forge.after_status = hook
-            output = self.github()
-            self.assertIn('closed, retargeted or its head moved', output)
-            self.assertEqual(self.merged_pr_calls(), [])
-
-    def test_github_auto_merge_can_be_disabled(self):
-        self.github(inputAutoMerge=False)
-        self.assertEqual(self.merged_pr_calls(), [])
-        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+            try:
+                output = self.github()
+            except ValueError as error:  # the moved head is also refused by the pin-update path
+                output = str(error)
+            self.assertEqual(self.puts(), [])
+            self.assertTrue('retargeted or its head moved' in output or 'head changed' in output, output)
 
     def test_github_merge_tolerates_blocked_and_moved_head(self):
         for code, text in ((405, 'blocked by repository rules'), (409, 'head moved')):
             self.setUp()
+            self.github()
             self.forge.put_error = code
             self.assertIn(text, self.github())
-            self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+            self.assertEqual(self.releases(), [])
         self.setUp()
+        self.github()
         self.forge.put_error = 500
         with self.assertRaises(HTTPError):
             self.github()
-        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+        self.assertEqual(self.releases(), [])
 
-    def test_github_lost_merge_response_still_dispatches_when_the_merge_landed(self):
-        self.forge.put_lost = True
-        output = self.github()
-        self.assertIn('as ' + 'c' * 40, output)
-        self.assertEqual(len(self.forge.made('POST', '/release-channels.yml/dispatches')), 1)
-
-    def test_github_5xx_merge_response_that_did_not_merge_raises(self):
-        self.forge.put_error = 503
-        with self.assertRaises(HTTPError):
+    def test_github_ambiguous_merge_responses_are_resolved_by_rereading_the_pr(self):
+        for error in (URLError('timed out'), http.client.IncompleteRead(b''), http.client.RemoteDisconnected('closed'),
+                      ConnectionResetError('reset'), TimeoutError('t'), HTTPError('u', 502, 'm', None, None)):
+            self.setUp()
             self.github()
-        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+            self.forge.put_lost = error
+            output = self.github()
+            self.assertIn('as ' + 'c' * 40, output, error)
+            self.assertEqual(len(self.releases()), 1, error)
 
-    def test_github_release_dispatch_retries_transient_failures_then_raises(self):
+    def test_github_ambiguous_merge_that_did_not_land_raises(self):
+        self.github()
+        original = self.forge.__call__
+        def lose_without_merging(rules, method, endpoint, data=None, *, token=None):
+            if method == 'PUT':
+                self.forge.calls.append((method, endpoint, data))
+                self.forge.tokens.append(token)
+                raise http.client.IncompleteRead(b'')
+            return original(rules, method, endpoint, data, token=token)
+        self.forge = Mock(side_effect=lose_without_merging, made=self.forge.made, calls=self.forge.calls)
+        with patch.object(a, 'api', self.forge), patch.object(a.channel, 'ROOT', self.work), \
+                patch.dict(a.os.environ, {'AUTOMATION_TOKEN': 'fixture-token', 'AUTOMATION_STATUS_TOKEN': 'status-token'}), \
+                patch.object(a, 'attribution', return_value=''), redirect_stdout(io.StringIO()):
+            with self.assertRaises(http.client.IncompleteRead):
+                a.inputs(dict(self.rules, forge='github', inputCheckWorkflows=['build.yml']))
+
+    def test_github_release_dispatch_retries_transient_failures_then_fails_the_run(self):
+        self.github()
         self.forge.release_failures = 1
         self.github()
-        self.assertEqual(len(self.forge.made('POST', '/release-channels.yml/dispatches')), 2)
+        self.assertEqual(len(self.releases()), 2)
         self.setUp()
+        self.github()
         self.forge.release_failures = 99
         with self.assertRaises(HTTPError):
             self.github()
-        self.assertEqual(len(self.forge.made('POST', '/release-channels.yml/dispatches')), 1 + len(a.API_RETRY_DELAYS))
+        self.assertEqual(len(self.releases()), 1 + len(a.API_RETRY_DELAYS))
 
     def test_github_missing_release_workflow_is_tolerated(self):
+        self.github()
         self.forge.release_error = 404
         self.assertIn('cannot be dispatched', self.github())
         self.setUp()
+        self.github()
         self.forge.release_error = 500
         with self.assertRaises(HTTPError):
             self.github()
+
+    def test_github_lost_release_dispatch_is_reconciled_on_the_next_run_once(self):
+        self.github()
+        self.forge.release_failures = 99
+        with self.assertRaises(HTTPError):
+            self.github()
+        self.assertEqual(self.forge.runs.get('release-channels.yml'), None)
+        self.forge.release_failures = 0
+        self.forge.workflow_status['build.yml'] = 'in_progress'  # the next candidate must not merge here
+        git(self.origin, 'update-ref', '-d', 'refs/heads/' + a.INPUT_BRANCH)
+        output = self.github(2)
+        self.assertIn('No release-channels.yml run followed merged update PR', output)
+        self.assertEqual(len(self.forge.runs['release-channels.yml']), 1)
+        before = len(self.releases())
+        self.github(2)
+        self.assertEqual(len(self.releases()), before)
+
+    def test_github_old_or_already_released_merges_are_not_reconciled(self):
+        self.github()
+        self.github()
+        self.assertEqual(len(self.forge.runs['release-channels.yml']), 1)
+        self.forge.workflow_status['build.yml'] = 'in_progress'  # the next candidate must not merge here
+        git(self.origin, 'update-ref', '-d', 'refs/heads/' + a.INPUT_BRANCH)
+        before = len(self.releases())
+        self.github(2)
+        self.assertEqual(len(self.releases()), before)
+        self.forge.runs.pop('release-channels.yml')
+        later = a.time.time() + a.MERGED_RECONCILE_WINDOW + 3600
+        with patch.object(a.time, 'time', return_value=later):
+            self.github(2)
+        self.assertEqual(len(self.releases()), before)
 
     def test_forgejo_still_schedules_the_squash_merge_and_never_puts(self):
         self.publish(1)

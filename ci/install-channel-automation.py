@@ -650,13 +650,20 @@ Every six hours, the updater resolves `tracking-inputs.json`, uses Nix to write
 the lock, pins Git sources exactly in flake.nix and evaluates. Changed pins go
 to one `automation/input-updates` branch and PR per repository, updated in place.
 On Forgejo that PR squash-merges itself once the required checks pass. On
-GitHub the controller merges it (merge commit, guarded by the exact head SHA,
-using the workflow token) only after it published the passing `test` status and
-every configured `inputCheckWorkflows` native check workflow passed on that
-exact head, and never when none is configured (the PR then awaits a human). It
-revalidates the PR just before merging, then dispatches `release-channels.yml`
-on the base branch, because a merge made with the workflow token does not
-trigger push workflows
+GitHub the merge is deferred to a later updater run: each run dispatches every
+configured `inputCheckWorkflows` workflow plus `pr-checks.yml` on the update
+branch when the automation identity has not already dispatched one for that
+head (runs by other people or events never count and never suppress a dispatch).
+At the start of the next run, if the latest automation run of every workflow
+succeeded on the PR's exact head, the controller publishes the `test` status,
+revalidates the PR, and merges it with a merge commit guarded by the head SHA
+using the workflow token. It never merges when no native workflow other than
+`pr-checks.yml` is configured (the PR then awaits a human), and it does not
+replace a candidate whose runs are still going (for up to six hours). A merge by
+the workflow token triggers no push workflows, so it then dispatches
+`release-channels.yml`; a later run re-dispatches it if that was lost. Residual
+race, as with a human merge: the base branch may move between the final read and
+the merge, which the repository ruleset must tolerate
 (`"inputAutoMerge": false` in channels.json turns this off on both forges).
 The manual-version monitor maintains one issue with candidates, failed checks,
 and unclassified files. Dynamic/unrecognized sources require manual review.
