@@ -53,6 +53,7 @@ def failure_detail(error):
 # Idempotent reads are retried after transport failures; writes are never retried.
 API_RETRY_DELAYS = (5, 20)
 API_RETRY_STATUS = {502, 503, 504}
+INPUT_CHECK_TIMEOUT = 1800
 
 
 def transient_api_failure(error):
@@ -389,14 +390,65 @@ def schedule_input_merge(rules, prefix, pr):
     print('Update PR ' + str(pr['number']) + ' merges when its required checks pass')
 
 
+def wait_input_checks(rules, prefix, head, *, timeout=None):
+    """True once every configured native check workflow passed on exactly `head`.
+
+    No configured workflow means no native build gate, so nothing is merged.
+    """
+    configured = list(rules.get('inputCheckWorkflows') or [])
+    if not configured:
+        print('No native build workflow is configured (inputCheckWorkflows); the update PR awaits review')
+        return False
+    deadline = time.monotonic() + (INPUT_CHECK_TIMEOUT if timeout is None else timeout)
+    phase('wait-native-input-checks')
+    for workflow in configured + ([] if PR_CHECKS in configured else [PR_CHECKS]):
+        if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
+            raise ValueError('Invalid input check workflow')
+        endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
+                    + '&branch=' + INPUT_BRANCH + '&per_page=20')
+        while True:
+            runs = api(rules, 'GET', endpoint).get('workflow_runs') or []
+            run = next((r for r in runs if r.get('head_sha') == head and r.get('head_branch') == INPUT_BRANCH), None)
+            if run and run.get('status') == 'completed':
+                break
+            if time.monotonic() >= deadline:
+                print('Not merging: ' + workflow + (' did not finish' if run else ' has no run') +
+                      ' on ' + head + ' before the timeout')
+                return False
+            time.sleep(20)
+        if run.get('conclusion') != 'success':
+            print('Not merging: ' + workflow + ' concluded ' + str(run.get('conclusion')) + ' on ' + head)
+            return False
+    return True
+
+
 def merge_input_pr(rules, prefix, pr, head):
-    """GitHub: merge the update PR now that `test` passed on exactly `head`."""
+    """GitHub: merge the update PR once every native check passed on exactly `head`.
+
+    The merge and the release dispatch use the workflow token (the one that owns
+    the `test` status), never the possibly admin-owned AUTOMATION_TOKEN, so the
+    ruleset's bypass is not inherited.
+    """
     if rules['forge'] != 'github' or rules.get('inputAutoMerge') is False:
         return
     number = str(pr['number'])
+    token = os.environ.get('AUTOMATION_STATUS_TOKEN')
+    if not token:
+        print('Not merging update PR ' + number + ': the workflow token is not available')
+        return
+    if not wait_input_checks(rules, prefix, head):
+        return
+    phase('revalidate-input-pr')
+    live = api(rules, 'GET', prefix + '/pulls/' + number)
+    if (live.get('state') != 'open' or not input_pr(rules, live)
+            or live.get('base', {}).get('ref') != rules['branch']
+            or live.get('head', {}).get('sha') != head):
+        print('Not merging update PR ' + number + ': it was closed, retargeted or its head moved')
+        return
     phase('merge-input-pr')
+    merged = None
     try:
-        api(rules, 'PUT', prefix + '/pulls/' + number + '/merge', {'merge_method': 'merge', 'sha': head})
+        api(rules, 'PUT', prefix + '/pulls/' + number + '/merge', {'merge_method': 'merge', 'sha': head}, token=token)
     except HTTPError as error:
         error.close()
         if error.code == 405:
@@ -405,20 +457,46 @@ def merge_input_pr(rules, prefix, pr, head):
         if error.code == 409:
             print('Update PR ' + number + ' head moved before the merge; a later run will merge it')
             return
-        raise
-    print('Merged update PR ' + number + ' at verified head ' + head)
+        if not transient_api_failure(error):
+            raise
+        merged = merge_outcome(rules, prefix, number, error)
+    except (URLError, OSError) as error:
+        if not transient_api_failure(error):
+            raise
+        merged = merge_outcome(rules, prefix, number, error)
+    print('Merged update PR ' + number + ' at verified head ' + head +
+          (' as ' + merged if merged else ''))
     # A merge made with the workflow token does not trigger push workflows, so
     # start the release build for the new pins explicitly (dispatch is exempt).
     phase('dispatch-release-channels')
-    try:
-        api(rules, 'POST', prefix + '/actions/workflows/release-channels.yml/dispatches', {'ref': rules['branch']})
-    except HTTPError as error:
-        error.close()
-        if error.code not in (404, 422):
-            raise
-        print('release-channels.yml cannot be dispatched on ' + rules['branch'] + '; it is not installed or has no dispatch trigger')
-        return
+    delays = iter(API_RETRY_DELAYS)
+    while True:
+        try:
+            api(rules, 'POST', prefix + '/actions/workflows/release-channels.yml/dispatches',
+                {'ref': rules['branch']}, token=token)
+            break
+        except (HTTPError, URLError, OSError) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+                if error.code in (404, 422):
+                    print('release-channels.yml cannot be dispatched on ' + rules['branch'] +
+                          '; it is not installed or has no dispatch trigger')
+                    return
+            delay = next(delays, None)
+            if delay is None or not transient_api_failure(error):
+                raise
+            print('Retrying release dispatch after a transient API failure in ' + str(delay) + 's',
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
     print('Dispatched release-channels.yml on ' + rules['branch'])
+
+
+def merge_outcome(rules, prefix, number, error):
+    """After an ambiguous merge response, the merge commit if it landed; otherwise re-raise."""
+    live = api(rules, 'GET', prefix + '/pulls/' + number)
+    if live.get('merged'):
+        return live.get('merge_commit_sha') or 'an unknown merge commit'
+    raise error
 
 
 def inputs(rules):

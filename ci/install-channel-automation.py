@@ -650,10 +650,13 @@ Every six hours, the updater resolves `tracking-inputs.json`, uses Nix to write
 the lock, pins Git sources exactly in flake.nix and evaluates. Changed pins go
 to one `automation/input-updates` branch and PR per repository, updated in place.
 On Forgejo that PR squash-merges itself once the required checks pass. On
-GitHub the controller merges it (merge commit, guarded by the exact head SHA)
-right after it publishes the passing `test` status for that head, then
-dispatches `release-channels.yml` on the base branch, because a merge made with
-the workflow token does not trigger push workflows
+GitHub the controller merges it (merge commit, guarded by the exact head SHA,
+using the workflow token) only after it published the passing `test` status and
+every configured `inputCheckWorkflows` native check workflow passed on that
+exact head, and never when none is configured (the PR then awaits a human). It
+revalidates the PR just before merging, then dispatches `release-channels.yml`
+on the base branch, because a merge made with the workflow token does not
+trigger push workflows
 (`"inputAutoMerge": false` in channels.json turns this off on both forges).
 The manual-version monitor maintains one issue with candidates, failed checks,
 and unclassified files. Dynamic/unrecognized sources require manual review.
