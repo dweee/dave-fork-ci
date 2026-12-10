@@ -305,6 +305,27 @@ class ChannelWorkflowRefs(unittest.TestCase):
                     if forge == 'forgejo':
                         self.assertEqual('container' in retention, expected == 'nix')
 
+    def test_forgejo_checkout_retries_over_http11_and_guards_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflows = self.generated('forgejo', directory, ('x86_64-linux', 'aarch64-linux'))
+        release = workflows['release-channels']
+        for name, job in release['jobs'].items():
+            checkout = job['steps'][0]
+            self.assertEqual(checkout['name'], 'Checkout exact source without a Node dependency', name)
+            self.assertIn('GIT_CONFIG_COUNT=2', checkout['run'])
+            self.assertIn('GIT_CONFIG_KEY_0=http.extraHeader', checkout['run'])
+            self.assertIn('GIT_CONFIG_KEY_1=http.version GIT_CONFIG_VALUE_1=HTTP/1.1', checkout['run'])
+            self.assertIn('for attempt in 1 2 3; do', checkout['run'])
+            self.assertIn('rm -rf .git', checkout['run'])
+            self.assertIn('[ "$(git rev-parse HEAD)" = "$SHA" ]', checkout['run'])
+            if name.startswith(('build_', 'retain_')):
+                cleanup = job['steps'][-1]
+                self.assertEqual(cleanup['if'], '${{ always() }}')
+                self.assertTrue(
+                    cleanup['run'].startswith('if [ -f flake.nix ] && [ -f ci/configure-niks3.py ]; then '),
+                    (name, cleanup['run']),
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
