@@ -225,12 +225,13 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
     live = api(rules, 'GET', prefix + '/pulls/' + str(number))
     if (live.get('state') != 'open' or not input_pr(rules, live)
             or live.get('head', {}).get('sha') != head):
-        return
+        return False
     phase('publish-input-check')
     api(rules, 'POST', prefix + '/statuses/' + head, {
         'context': 'test', 'state': 'success', 'description': 'Passed on the exact input update head',
         'target_url': 'https://github.com/' + rules['repository'] + '/actions/runs/' + str(run['id']),
     }, token=token)
+    return True
 
 
 def open_input_prs(rules, prefix):
@@ -367,8 +368,10 @@ def checks_still_running(rules, prefix, head):
 
 
 def schedule_input_merge(rules, prefix, pr):
-    # Forgejo only; the GitHub REST API has no auto-merge. Pin-only changes still
-    # have to pass the required PR checks, and channel promotion still gates hosts.
+    # Forgejo schedules a squash merge for when the required checks pass.
+    # GitHub has no scheduled merge here: merge_input_pr() merges directly once
+    # the required `test` status is published on the exact head. Pin-only changes
+    # still have to pass the required PR checks, and channel promotion still gates hosts.
     if rules['forge'] != 'forgejo' or rules.get('inputAutoMerge') is False:
         return
     phase('schedule-input-merge')
@@ -384,6 +387,38 @@ def schedule_input_merge(rules, prefix, pr):
             return
         raise
     print('Update PR ' + str(pr['number']) + ' merges when its required checks pass')
+
+
+def merge_input_pr(rules, prefix, pr, head):
+    """GitHub: merge the update PR now that `test` passed on exactly `head`."""
+    if rules['forge'] != 'github' or rules.get('inputAutoMerge') is False:
+        return
+    number = str(pr['number'])
+    phase('merge-input-pr')
+    try:
+        api(rules, 'PUT', prefix + '/pulls/' + number + '/merge', {'merge_method': 'merge', 'sha': head})
+    except HTTPError as error:
+        error.close()
+        if error.code == 405:
+            print('Update PR ' + number + ' is not mergeable or is blocked by repository rules; it awaits review')
+            return
+        if error.code == 409:
+            print('Update PR ' + number + ' head moved before the merge; a later run will merge it')
+            return
+        raise
+    print('Merged update PR ' + number + ' at verified head ' + head)
+    # A merge made with the workflow token does not trigger push workflows, so
+    # start the release build for the new pins explicitly (dispatch is exempt).
+    phase('dispatch-release-channels')
+    try:
+        api(rules, 'POST', prefix + '/actions/workflows/release-channels.yml/dispatches', {'ref': rules['branch']})
+    except HTTPError as error:
+        error.close()
+        if error.code not in (404, 422):
+            raise
+        print('release-channels.yml cannot be dispatched on ' + rules['branch'] + '; it is not installed or has no dispatch trigger')
+        return
+    print('Dispatched release-channels.yml on ' + rules['branch'])
 
 
 def inputs(rules):
@@ -442,9 +477,15 @@ def inputs(rules):
                                                        'head': INPUT_BRANCH, 'base': rules['branch'], 'body': body})
         print(current.get('html_url', 'Created input update PR'))
     # The listed PR head predates a push made by this run.
+    published = False
     if dispatch_input_checks(rules, prefix, {'head': {'ref': INPUT_BRANCH, 'sha': head}}):
-        publish_input_status(rules, prefix, current['number'], head)
+        published = publish_input_status(rules, prefix, current['number'], head)
     schedule_input_merge(rules, prefix, current)
+    if rules['forge'] == 'github' and rules.get('inputAutoMerge') is not False:
+        if published:
+            merge_input_pr(rules, prefix, current, head)
+        else:
+            print('Not merging update PR ' + str(current['number']) + ': the required check was not published on ' + head)
     consolidate_input_prs(rules, prefix, prs, current, head)
 
 

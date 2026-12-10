@@ -386,6 +386,7 @@ class FakeForge:
     """The few Forgejo/GitHub API calls the input publisher makes, with call records."""
     def __init__(self, repository='o/r'):
         self.repository, self.prs, self.calls, self.status, self.merge_error = repository, [], [], 'success', None
+        self.put_error = self.release_error = None
         self.changed_heads = {}
 
     def pr(self, number, ref, files=('flake.lock',), sha=None):
@@ -412,6 +413,14 @@ class FakeForge:
             return self.pr(100 + len(self.prs), data['head'])
         if method == 'GET' and endpoint.startswith(prefix + '/commits/'):
             return {'state': self.status}
+        if method == 'PUT' and endpoint.endswith('/merge'):
+            if self.put_error:
+                raise HTTPError('u', self.put_error, 'm', None, None)
+            return {'merged': True}
+        if method == 'POST' and endpoint.endswith('/release-channels.yml/dispatches'):
+            if self.release_error:
+                raise HTTPError('u', self.release_error, 'm', None, None)
+            return None
         if method == 'POST' and endpoint.endswith('/merge'):
             if self.merge_error:
                 raise HTTPError('u', self.merge_error, 'm', None, None)
@@ -641,13 +650,66 @@ class InputUpdatePR(unittest.TestCase):
         self.publish(1, inputAutoMerge=False)
         self.assertEqual(self.forge.made('POST', '/merge'), [])
         self.forge = FakeForge()
-        with patch.object(a, 'attribution', return_value=''), patch.object(a, 'publish_input_status') as status:
+        with patch.object(a, 'attribution', return_value=''), patch.object(a, 'publish_input_status', return_value=False) as status:
             self.publish(2, forge='github')
         status.assert_called_once_with(dict(self.rules, forge='github'), '/repos/o/r', self.forge.prs[0]['number'], self.branch())
         self.assertEqual(self.forge.made('POST', '/merge'), [])
         runs = [c for c in self.forge.calls if '/actions/workflows/pr-checks.yml/runs?head_sha=' + self.branch() in c[1]]
         self.assertEqual(len(runs), 1)
         self.assertEqual(self.forge.made('POST', '/dispatches')[0][2], {'ref': a.INPUT_BRANCH})
+
+    def github(self, published=True, **rules):
+        with patch.object(a, 'attribution', return_value=''), \
+                patch.object(a, 'publish_input_status', return_value=published):
+            return self.publish(1, forge='github', **rules)
+
+    def test_github_merges_with_the_head_guard_and_dispatches_release_channels(self):
+        output = self.github()
+        puts = self.forge.made('PUT', '/merge')
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][1], '/repos/o/r/pulls/' + str(self.forge.prs[0]['number']) + '/merge')
+        self.assertEqual(puts[0][2], {'merge_method': 'merge', 'sha': self.branch()})
+        self.assertEqual(self.forge.made('POST', '/merge'), [])
+        release = self.forge.made('POST', '/release-channels.yml/dispatches')
+        self.assertEqual([c[2] for c in release], [{'ref': 'main'}])
+        self.assertLess(self.forge.calls.index(puts[0]), self.forge.calls.index(release[0]))
+        self.assertIn('Merged update PR', output)
+
+    def test_github_does_not_merge_without_a_published_status(self):
+        output = self.github(published=False)
+        self.assertEqual(self.forge.made('PUT', '/merge'), [])
+        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+        self.assertIn('required check was not published', output)
+
+    def test_github_auto_merge_can_be_disabled(self):
+        self.github(inputAutoMerge=False)
+        self.assertEqual(self.forge.made('PUT', '/merge'), [])
+        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+
+    def test_github_merge_tolerates_blocked_and_moved_head(self):
+        for code, text in ((405, 'blocked by repository rules'), (409, 'head moved')):
+            self.setUp()
+            self.forge.put_error = code
+            self.assertIn(text, self.github())
+            self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
+        self.setUp()
+        self.forge.put_error = 500
+        with self.assertRaises(HTTPError):
+            self.github()
+
+    def test_github_merge_tolerates_a_missing_release_workflow(self):
+        self.forge.release_error = 404
+        self.assertIn('cannot be dispatched', self.github())
+        self.setUp()
+        self.forge.release_error = 500
+        with self.assertRaises(HTTPError):
+            self.github()
+
+    def test_forgejo_still_schedules_the_squash_merge_and_never_puts(self):
+        self.publish(1)
+        self.assertEqual(len(self.forge.made('POST', '/merge')), 1)
+        self.assertEqual(self.forge.made('PUT', '/merge'), [])
+        self.assertEqual(self.forge.made('POST', '/release-channels.yml/dispatches'), [])
 
 
 class InputStatus(unittest.TestCase):
