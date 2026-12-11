@@ -308,9 +308,26 @@ def install(args):
                  'env': {'TOKEN': expr('github.token'), 'SERVER': expr('github.server_url'),
                          'REPO': expr('github.repository'), 'SHA': revision or expr('github.sha')},
                  'run': 'set -eu\nauth=$(printf "x-access-token:%s" "$TOKEN" | base64 | tr -d "\\n")\n'
-                        'git init -q .\ngit remote add origin "$SERVER/$REPO.git"\n'
-                        'git -c http.extraHeader="Authorization: Basic $auth" fetch -q origin "$SHA"\n'
-                        'git checkout -q --detach FETCH_HEAD\n'}]
+                        'fetched=0\n'
+                        'for attempt in 1 2 3; do\n'
+                        '  rm -rf .git\n'
+                        '  git init -q .\n'
+                        '  git remote add origin "$SERVER/$REPO.git"\n'
+                        '  if GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.extraHeader '
+                        'GIT_CONFIG_VALUE_0="Authorization: Basic $auth" '
+                        'GIT_CONFIG_KEY_1=http.version GIT_CONFIG_VALUE_1=HTTP/1.1 '
+                        'git fetch -q origin "$SHA"; then\n'
+                        '    fetched=1\n'
+                        '    break\n'
+                        '  fi\n'
+                        '  case "$attempt" in\n'
+                        '    1) sleep 5 ;;\n'
+                        '    2) sleep 15 ;;\n'
+                        '  esac\n'
+                        'done\n'
+                        '[ "$fetched" = 1 ]\n'
+                        'git checkout -q --detach FETCH_HEAD\n'
+                        '[ "$(git rev-parse HEAD)" = "$SHA" ]\n'}]
     def bootstrap(cores=1, runner=None, cleanup=False):
         if not github:
             if shared:
@@ -383,6 +400,9 @@ def install(args):
         return 'nix shell '+flags+'--option accept-flake-config false --no-write-lock-file --inputs-from . nixpkgs#python3 -c '+command
     def python(command, readonly=False):
         return shell('python3 '+command, readonly=readonly)
+    def cleanup_reader():
+        cmd = python('ci/configure-niks3.py --cleanup', readonly=True)
+        return cmd if github else f'if [ -f flake.nix ] && [ -f ci/configure-niks3.py ]; then {cmd}; fi'
     source_only = not (root / 'flake.nix').exists()
     if not config.get('targets'):
         previous = workflow_dir / 'release-channels.yml'
@@ -436,7 +456,7 @@ def install(args):
                  'env': {'STATUS_TOKEN' if github else 'SOURCE_TOKEN': expr('github.token')},
                  'run': python('ci/release-channel.py build --system '+system)},
                 {'name': 'Remove cache reader', 'if': expr('always()'),
-                 'run': python('ci/configure-niks3.py --cleanup', readonly=True)}]
+                 'run': cleanup_reader()}]
             if github:
                 # checks: write lets the gate keep one live progress check run;
                 # GitHub serves job logs only after a job ends.
@@ -477,7 +497,7 @@ def install(args):
                  'env': {'SOURCE_TOKEN': expr('github.token')},
                  'run': python('ci/release-channel.py retain --system '+system)},
                 {'name': 'Remove private reader', 'if': expr('always()'),
-                 'run': python('ci/configure-niks3.py --cleanup', readonly=True)}]
+                 'run': cleanup_reader()}]
             if github:
                 retention['permissions'] = {'contents': 'read', 'id-token': 'write'}
             jobs['retain_'+system.replace('-', '_')] = retention
@@ -509,7 +529,7 @@ def install(args):
                 'env':{'NIKS3_READ_NETRC':expr('secrets.FLAKEY_NIKS3_READ_NETRC')},
                 'run':python('ci/configure-niks3.py')})
             promoter['steps'].append({'name':'Remove cache reader', 'if':expr('always()'),
-                'run':python('ci/configure-niks3.py --cleanup', readonly=True)})
+                'run':cleanup_reader()})
         jobs['promote'] = promoter
         triggers = {
             'push': {'branches': [args.branch]},
