@@ -136,6 +136,28 @@ class Gates(unittest.TestCase):
             with self.assertRaises(c.CommandFailure): c.run('nix', 'path-info', 'x')
         self.assertEqual(run.call_count, 1)
 
+    def test_git_fetch_retries_truncated_transfers_but_push_does_not(self):
+        bad = subprocess.CompletedProcess(['git'], 128, stdout='', stderr='error: 45030 bytes of body are still expected\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output')
+        good = subprocess.CompletedProcess(['git'], 0, stdout='', stderr='')
+        with patch.object(c.subprocess, 'run', side_effect=[bad, good]) as run, patch.object(c.time, 'sleep'), \
+                patch.object(c, 'ensure_daemon') as daemon:
+            c.run('git', '-C', 'tree', 'fetch', 'https://example.invalid/r.git', 'a' * 40)
+        self.assertEqual(run.call_count, 2)
+        daemon.assert_not_called()
+        with patch.object(c.subprocess, 'run', return_value=bad) as run, patch.object(c.time, 'sleep'):
+            with self.assertRaises(c.CommandFailure): c.run('git', 'push', 'https://example.invalid/r.git', 'x')
+        self.assertEqual(run.call_count, 1)
+        auth = subprocess.CompletedProcess(['git'], 128, stdout='', stderr='fatal: Authentication failed')
+        with patch.object(c.subprocess, 'run', return_value=auth) as run, patch.object(c.time, 'sleep'):
+            with self.assertRaises(c.CommandFailure): c.run('git', 'fetch', 'https://example.invalid/r.git')
+        self.assertEqual(run.call_count, 1)
+
+    def test_channel_git_uses_http_1_1(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(c.os.environ, {'CHANNEL_TOKEN': 'token'}):
+            env = c.git_env(directory)
+        self.assertEqual((env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_KEY_0'], env['GIT_CONFIG_VALUE_0']),
+                         ('1', 'http.version', 'HTTP/1.1'))
+
     def test_command_failure_detail_is_redacted(self):
         diagnostic = ('building\nerror: unable to download \'https://user:fixture-secret@host/x\': '
                       'HTTP error 503 for /nix/store/' + 'a'*32 + '-private ghp_abc123')
