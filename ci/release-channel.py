@@ -161,7 +161,7 @@ def failure_category(diagnostic):
         ('cache-signature', r'lacks a signature|is not signed|invalid signature|no trusted signature|is untrusted'),
         ('authorization', r'HTTP[^\n]*(?:401|403)|unauthorized|forbidden|authentication failed'),
         ('daemon-unavailable', r"remote store 'daemon'|cannot connect to socket|daemon-socket"),
-        ('transport', r'unexpected eof|http/2|framing|connection reset|timed out|timeout|internalservererror|HTTP[^\n]*50[0-9]|'
+        ('transport', r'unexpected eof|early eof|bytes of body are still expected|http/2|framing|connection reset|timed out|timeout|internalservererror|HTTP[^\n]*50[0-9]|'
                       r'could not resolve host|resolving timed out|temporary failure in name resolution|connection refused|'
                       r'couldn.t connect|failed to connect|ssl connect error|partial file|transfer closed'),
         ('missing-input-or-output', r'HTTP[^\n]*404|does not exist|no such file|is not valid'),
@@ -260,11 +260,22 @@ def restart_daemon():
                          '(see /tmp/nix-daemon.log on the runner)', 'daemon-unavailable')
 
 
+# Read-only Git network commands. A fetch writes nothing until the whole pack
+# has arrived and been verified, so a truncated transfer ("early EOF") can be
+# retried; pushes never are.
+GIT_READ_ONLY = {'fetch', 'ls-remote'}
+
+
 def with_transport_retries(args, attempt, sleep=None):
-    """Call attempt() again after transport-class failures of `nix` commands."""
-    is_nix = bool(args) and Path(str(args[0])).name == 'nix'
-    retryable = RETRYABLE if is_nix and len(args) > 1 and args[1] in READ_ONLY else {'daemon-unavailable'}
-    delays = iter(TRANSPORT_RETRY_DELAYS if is_nix else ())
+    """Call attempt() again after transport-class failures of read-only `nix` and Git commands."""
+    program = Path(str(args[0])).name if args else ''
+    is_nix = program == 'nix'
+    git_read = program == 'git' and any(str(arg) in GIT_READ_ONLY for arg in args[1:])
+    if git_read:
+        retryable = {'transport'}
+    else:
+        retryable = RETRYABLE if is_nix and len(args) > 1 and args[1] in READ_ONLY else {'daemon-unavailable'}
+    delays = iter(TRANSPORT_RETRY_DELAYS if is_nix or git_read else ())
     while True:
         try:
             return attempt()
@@ -274,7 +285,8 @@ def with_transport_retries(args, attempt, sleep=None):
                 raise
             print('Retrying after ' + error.category + ' failure in ' + str(delay) + 's', file=sys.stderr, flush=True)
             (sleep or time.sleep)(delay)
-            ensure_daemon()
+            if is_nix:
+                ensure_daemon()
 
 
 def run(*args, env=None, deadline=None):
@@ -1733,8 +1745,11 @@ def git_env(directory):
     askpass.chmod(0o700)
     # The private-input reader is pull-only and must not shadow this narrowly
     # scoped writer. Never borrow desktop/global Git credentials for promotion.
+    # HTTP/1.1: fetches from git.monke.fail over HTTP/2 were cut short with
+    # "early EOF" (the same fix as the generated checkout step).
     return dict(os.environ, GIT_ASKPASS=str(askpass), GIT_TERMINAL_PROMPT='0',
-                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.version', GIT_CONFIG_VALUE_0='HTTP/1.1')
 
 
 def promote(channel, revision, proofs, retention=None):
