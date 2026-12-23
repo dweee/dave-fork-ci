@@ -229,7 +229,7 @@ class BuildAndWorkflowTests(unittest.TestCase):
         source = (ROOT / '.github/workflows/upstream-sync.yml').read_text()
         config = source.split("<< 'EOF'\n", 1)[1].split('          EOF', 1)[0]
         allowlist = tomllib.loads(textwrap.dedent(config))['allowlists'][5]
-        self.assertEqual((allowlist['condition'], allowlist['regexTarget']), ('AND', 'match'))
+        self.assertEqual((allowlist['condition'], allowlist['regexTarget']), ('AND', 'secret'))
         self.assertEqual(allowlist['targetRules'], ['jwt'])
         path = lambda name: any(re.search(pattern, name) for pattern in allowlist['paths'])
         self.assertTrue(path('shared/utils/src/logs.rs'))
@@ -238,6 +238,9 @@ class BuildAndWorkflowTests(unittest.TestCase):
         match = lambda text: any(re.search(pattern, text) for pattern in allowlist['regexes'])
         self.assertTrue(match('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123'))
         self.assertFalse(match('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.realsignature456'))
+        # A longer token that merely contains the fixture is a different secret.
+        self.assertFalse(match('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123real'))
+        self.assertFalse(match('x.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123'))
 
     def test_scanner_unit_test_fixture_exception_is_scoped_to_unit_test_files(self):
         import re
