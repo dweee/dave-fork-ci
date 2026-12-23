@@ -180,6 +180,14 @@ jobs:
           targetRules = ["generic-api-key", "private-key"]
           condition = "AND"
           paths = ['''^tests/src/unit/test_[a-z0-9_]+\.py$''']
+
+          [[allowlists]]
+          description = "Kopuz log scrubber unit test uses a synthetic JWT (alg HS256, sub 1234567890) to check redaction"
+          targetRules = ["jwt"]
+          condition = "AND"
+          paths = ['''^shared/utils/src/logs\.rs$''']
+          regexTarget = "match"
+          regexes = ['''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.signaturepart123''']
           EOF
           mkdir -p "$RUNNER_TEMP/empty-ignore"
           set -o pipefail

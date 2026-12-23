@@ -222,6 +222,23 @@ class BuildAndWorkflowTests(unittest.TestCase):
         self.assertTrue(line('    "decompiler/Makefile": "' + 'ab' * 32 + '",'))
         self.assertFalse(line('    "token": "sntrys_' + 'ab' * 32 + '",'))
 
+    def test_scanner_kopuz_jwt_exception_covers_only_the_synthetic_token_in_logs_rs(self):
+        import re
+        import textwrap
+        import tomllib
+        source = (ROOT / '.github/workflows/upstream-sync.yml').read_text()
+        config = source.split("<< 'EOF'\n", 1)[1].split('          EOF', 1)[0]
+        allowlist = tomllib.loads(textwrap.dedent(config))['allowlists'][5]
+        self.assertEqual((allowlist['condition'], allowlist['regexTarget']), ('AND', 'match'))
+        self.assertEqual(allowlist['targetRules'], ['jwt'])
+        path = lambda name: any(re.search(pattern, name) for pattern in allowlist['paths'])
+        self.assertTrue(path('shared/utils/src/logs.rs'))
+        self.assertFalse(path('shared/utils/src/other.rs'))
+        self.assertFalse(path('x/shared/utils/src/logs.rs'))
+        match = lambda text: any(re.search(pattern, text) for pattern in allowlist['regexes'])
+        self.assertTrue(match('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123'))
+        self.assertFalse(match('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.realsignature456'))
+
     def test_scanner_unit_test_fixture_exception_is_scoped_to_unit_test_files(self):
         import re
         import textwrap
