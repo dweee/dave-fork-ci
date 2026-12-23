@@ -83,6 +83,8 @@ Nix signature checks remain enabled.
 
 ## Failures and review
 
+`upstream_paths` in `.fork-ci.json` lists up to 20 literal files that sit inside a protected directory but must move with the source, such as a Go vendor hash next to the fork's own Nix recipes. Only those files take the merged version; new or changed neighbours still stay on the fork version. The list cannot name control files, `flake.nix`, `flake.lock` or required paths, takes no wildcards, and an entry that becomes a symlink or an executable stops the sync.
+
 Conflicts outside the fork's control paths, upstream branch rewrites, and moved release tags stop automatic maintenance. Upstream edits to `.github`, `.forgejo`, `.gitmodules`, `.fork-ci`, `.fork-ci.json` and configured protected paths stay on the fork version, including modify/delete conflicts limited to those paths, so an upstream workflow tweak does not block the source update. A symlink planted on one of those paths is removed without being followed. New secret detections also stop builds. Remaining conflicts require a local review and an ordinary reviewed commit; broad scanner exclusions and dropping local changes are not automatic repairs. A clean candidate branch remains available when a later build/cache/promotion fails. Conflicting merges do not publish a candidate. Concurrent operator work is preserved by rechecking the expected base and passing the verified head SHA to GitHub’s merge API.
 
 ### Blocked-sync issue

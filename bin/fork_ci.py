@@ -18,6 +18,7 @@ import sync_report
 
 SHA = re.compile(r"[a-f0-9]{40}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+FOLLOWED = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.+-]*(?:/[A-Za-z0-9_.][A-Za-z0-9_.+-]*)+")
 ATTR = re.compile(r"[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*")
 RUNNERS = {'aarch64-darwin': 'macos-15', 'x86_64-linux': 'ubuntu-24.04',
            'aarch64-linux': 'ubuntu-24.04-arm'}
@@ -123,6 +124,19 @@ def validate_policy(policy):
     for pattern in policy.get('protected_paths', []):
         if not isinstance(pattern, str) or not pattern:
             raise Blocked('Invalid protected path pattern')
+    followed = policy.get('upstream_paths', [])
+    if not isinstance(followed, list) or len(followed) > 20:
+        raise Blocked('Upstream paths must be a bounded list of literal files')
+    for path in followed:
+        # Plain ASCII names only: no pathspec magic, quoting or look-alike characters.
+        if (not isinstance(path, str) or not FOLLOWED.fullmatch(path)
+                or any(p in ('.', '..') or p.lower() == '.git' for p in path.split('/'))):
+            raise Blocked('Upstream paths must be literal files within the fork')
+        if any(fnmatch.fnmatchcase(path, p)
+               for p in PROTECTED + ['flake.nix', 'flake.lock'] + policy.get('required_paths', [])):
+            raise Blocked('Upstream paths cannot release control/required files')
+        if not any(fnmatch.fnmatchcase(path, p) for p in policy.get('protected_paths', [])):
+            raise Blocked('Upstream paths only make sense inside protected paths')
     excluded = policy.get('history_exclude', [])
     if not isinstance(excluded, list) or len(excluded) > 100:
         raise Blocked('History exclusions must be a bounded list of literal paths')
@@ -132,7 +146,8 @@ def validate_policy(policy):
                 or any(c in path for c in '*?[]\\\r\n\0')
                 or any(fnmatch.fnmatchcase(path, p) or p.startswith(path + '/')
                        for p in PROTECTED + ['flake.nix'] + policy.get('required_paths', [])
-                       + policy.get('protected_paths', []))):
+                       + policy.get('protected_paths', []))
+                or any(p == path or p.startswith(path + '/') for p in followed)):
             raise Blocked('History exclusions cannot hide control/protected files')
     return policy
 
@@ -186,7 +201,7 @@ def tree_bytes(repo, revision, path, optional=False):
 
 
 def changes(repo, base, head):
-    return [p.decode() for p in git(repo, 'diff', '--name-only', '-z', base, head).stdout.split(b'\0') if p]
+    return [p.decode() for p in git(repo, 'diff', '--no-renames', '--name-only', '-z', base, head).stdout.split(b'\0') if p]
 
 
 def protected_patterns(policy):
@@ -194,6 +209,10 @@ def protected_patterns(policy):
 
 
 def path_protected(path, policy):
+    # upstream_paths names single files (a dependency hash, say) that must move with
+    # the source although the directory around them stays on the fork version.
+    if path in policy.get('upstream_paths', []):
+        return False
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in protected_patterns(policy))
 
 
@@ -210,8 +229,40 @@ def unmerged(repo):
     return [p.decode() for p in git(repo, 'diff', '--name-only', '-z', '--diff-filter=U').stdout.split(b'\0') if p]
 
 
+def plain_file(listing, path):
+    """Pick one file out of `ls-files --stage -z` or `ls-tree -z` output for path and its parents.
+
+    Returns (mode, blob), or None when the file was simply removed. A parent that is
+    itself an entry is a symlink or submodule standing where a directory belongs, and
+    an entry below path means upstream turned the file into a directory.
+    """
+    found = None
+    for entry in filter(None, listing.stdout.decode().split('\0')):
+        fields, name = entry.split('\t', 1)
+        mode, *rest = fields.split(' ')
+        # Index lines are "mode blob stage"; tree lines are "mode type blob".
+        blob, clean = (rest[1], rest[0] == 'blob') if rest[0] in ('blob', 'tree', 'commit') else (rest[0], rest[1] == '0')
+        if name == path and found is None and clean and mode == '100644':
+            found = mode, blob
+        elif (name == path or name.startswith(path + '/')
+              or (path.startswith(name + '/') and mode != '040000')):
+            raise Blocked('Upstream path ' + ascii(path) + ' is not a plain file in a plain directory',
+                          paths=[path], deterministic=True)
+    return found
+
+
+def with_parents(path):
+    parts = path.split('/')
+    return ['/'.join(parts[:n]) for n in range(1, len(parts) + 1)]
+
+
+def index_entry(repo, path):
+    return plain_file(git(repo, '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', *with_parents(path)), path)
+
+
 def restore_protected(repo, base, policy):
     """Keep the fork's control files. Upstream edits there are not a source update."""
+    followed = {path: index_entry(repo, path) for path in policy.get('upstream_paths', [])}
     for root in protected_roots(policy):
         worktree = repo / root
         if worktree.is_symlink():
@@ -220,6 +271,15 @@ def restore_protected(repo, base, policy):
         git(repo, 'rm', '-r', '--cached', '--ignore-unmatch', '--quiet', '--', root, check=False)
         if git(repo, 'cat-file', '-e', base + ':' + root, check=False).returncode == 0:
             git(repo, 'checkout', base, '--', root)
+        # Files upstream added here are out of the index now. Left on disk they would
+        # stop the next merge of this run (a branch and a release are merged in turn).
+        git(repo, '--literal-pathspecs', 'clean', '-ffdxq', '--', root)
+    for path, entry in followed.items():
+        if entry is None:
+            git(repo, 'rm', '--force', '--ignore-unmatch', '--quiet', '--', path)
+        else:
+            git(repo, 'update-index', '--add', '--cacheinfo', ','.join((*entry, path)))
+            git(repo, 'checkout-index', '--force', '--', path)
     if unmerged(repo):
         left = unmerged(repo)
         git(repo, 'merge', '--abort', check=False)
@@ -228,13 +288,13 @@ def restore_protected(repo, base, policy):
 
 
 def guard(repo, base, head, policy, allow_state=False):
-    patterns = PROTECTED + policy.get('protected_paths', [])
     blocked = [p for p in changes(repo, base, head)
-               if not (allow_state and p == STATE)
-               and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
+               if not (allow_state and p == STATE) and path_protected(p, policy)]
     if blocked:
         raise Blocked('Upstream changes control/protected files (' + ', '.join(ascii(p) for p in blocked[:10])
                       + '); local review is required', paths=blocked, deterministic=True)
+    for path in policy.get('upstream_paths', []):
+        plain_file(git(repo, '--literal-pathspecs', 'ls-tree', '-z', head, '--', *with_parents(path)), path)
     for path in ['flake.nix', '.fork-ci.json', *policy.get('required_paths', [])]:
         mode = text(repo, 'ls-tree', head, '--', path).split(' ', 1)[0]
         if mode not in ('100644', '100755', '040000'):
@@ -269,11 +329,15 @@ def merge_candidate(repo, base, targets, policy, state):
                                   + paths + more, paths=conflicts, deterministic=True)
                 raise Blocked('Git could not start the merge of upstream ' + target[:12])
         step('check merged candidate against protected paths')
-        restore_protected(repo, base, policy)
-        guard(repo, base, 'HEAD', policy)
-        # A pending merge is in the index; HEAD still points at its first parent.
-        tree = text(repo, 'write-tree')
-        guard(repo, base, tree, policy)
+        try:
+            restore_protected(repo, base, policy)
+            guard(repo, base, 'HEAD', policy)
+            # A pending merge is in the index; HEAD still points at its first parent.
+            tree = text(repo, 'write-tree')
+            guard(repo, base, tree, policy)
+        except Blocked:
+            git(repo, 'merge', '--abort', check=False)
+            raise
         git(repo, 'commit', '--no-gpg-sign', '-m', 'Merge upstream ' + target, extra_env=env)
     guard(repo, base, 'HEAD', policy)
     file = repo / STATE
