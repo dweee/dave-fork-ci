@@ -233,7 +233,8 @@ def plain_file(listing, path):
     """Pick one file out of `ls-files --stage -z` or `ls-tree -z` output for path and its parents.
 
     Returns (mode, blob), or None when the file was simply removed. A parent that is
-    itself an entry is a symlink or submodule standing where a directory belongs.
+    itself an entry is a symlink or submodule standing where a directory belongs, and
+    an entry below path means upstream turned the file into a directory.
     """
     found = None
     for entry in filter(None, listing.stdout.decode().split('\0')):
@@ -243,7 +244,8 @@ def plain_file(listing, path):
         blob, clean = (rest[1], rest[0] == 'blob') if rest[0] in ('blob', 'tree', 'commit') else (rest[0], rest[1] == '0')
         if name == path and found is None and clean and mode == '100644':
             found = mode, blob
-        elif name == path or (path.startswith(name + '/') and mode != '040000'):
+        elif (name == path or name.startswith(path + '/')
+              or (path.startswith(name + '/') and mode != '040000')):
             raise Blocked('Upstream path ' + ascii(path) + ' is not a plain file in a plain directory',
                           paths=[path], deterministic=True)
     return found

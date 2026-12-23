@@ -256,6 +256,16 @@ class MergeTests(unittest.TestCase):
             self.followed(target)
         self.assertEqual(ci.tree_bytes(self.repo, 'HEAD', 'nix/hash.txt'), b'old\n')
 
+    def test_upstream_path_cannot_become_a_directory(self):
+        def change(repo):
+            (repo / 'nix/hash.txt').unlink()
+            (repo / 'nix/hash.txt').mkdir()
+            (repo / 'nix/hash.txt/inner').write_text('new\n')
+        target = self.hashes(change)
+        with self.assertRaisesRegex(ci.Blocked, 'plain file'):
+            self.followed(target)
+        self.assertEqual(ci.tree_bytes(self.repo, 'HEAD', 'nix/hash.txt'), b'old\n')
+
     def test_branch_and_release_that_both_add_a_protected_file(self):
         def change(repo):
             (repo / 'nix/added.nix').write_text('one\n')
