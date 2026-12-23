@@ -195,6 +195,63 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(ci.tree_bytes(self.repo, candidate, 'upstream.txt'), b'synced\n')
         self.assertEqual(ci.tree_bytes(self.repo, candidate, 'local-patch.txt'), b'preserve custom behavior\n')
 
+    def followed(self, target, paths=('nix/hash.txt',)):
+        policy = copy.deepcopy(POLICY)
+        policy['protected_paths'] = ['nix/**']
+        policy['upstream_paths'] = list(paths)
+        ci.validate_policy(policy)
+        state = {'version': 1, 'upstream': 'example/project', 'track': 'both', 'branch': target, 'release': None}
+        candidate = ci.merge_candidate(self.repo, self.base, [target], policy, state)
+        ci.verify(self.repo, self.base, candidate, self.base, policy)
+        return candidate
+
+    def hashes(self, change):
+        """A protected directory both sides share; change(repo) is the upstream edit."""
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        (self.repo / 'nix/hash.txt').write_text('old\n')
+        self.base = self.commit('shared hash')
+        change(self.repo)
+        target = self.commit('upstream edit')
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        return target
+
+    def test_upstream_path_moves_while_its_directory_stays_on_the_fork(self):
+        def change(repo):
+            (repo / 'nix/hash.txt').write_text('new\n')
+            (repo / 'nix/package.nix').write_text('upstream build\n')
+            (repo / 'nix/added.nix').write_text('new upstream build file\n')
+            (repo / 'upstream.txt').write_text('synced\n')
+        candidate = self.followed(self.hashes(change))
+        self.assertEqual(ci.tree_bytes(self.repo, candidate, 'nix/hash.txt'), b'new\n')
+        self.assertEqual(ci.tree_bytes(self.repo, candidate, 'nix/package.nix'), b'{}\n')
+        self.assertIsNone(ci.tree_bytes(self.repo, candidate, 'nix/added.nix', optional=True))
+        self.assertEqual(ci.tree_bytes(self.repo, candidate, 'upstream.txt'), b'synced\n')
+        self.assertEqual(ci.text(self.repo, 'diff', '--name-only', 'HEAD'), '')
+
+    def test_upstream_path_deletion_follows_upstream(self):
+        candidate = self.followed(self.hashes(lambda repo: (repo / 'nix/hash.txt').unlink()))
+        self.assertIsNone(ci.tree_bytes(self.repo, candidate, 'nix/hash.txt', optional=True))
+
+    def test_upstream_path_cannot_become_a_symlink_or_program(self):
+        def link(repo):
+            (repo / 'nix/hash.txt').unlink()
+            (repo / 'nix/hash.txt').symlink_to('/etc/passwd')
+        start = self.base
+        for change in (link, lambda repo: (repo / 'nix/hash.txt').chmod(0o755)):
+            with self.subTest(change=change):
+                self.base = start
+                target = self.hashes(change)
+                with self.assertRaisesRegex(ci.Blocked, 'plain merged file'):
+                    self.followed(target)
+                ci.git(self.repo, 'merge', '--abort')
+
+    def test_upstream_path_conflict_still_needs_a_person(self):
+        target = self.hashes(lambda repo: (repo / 'nix/hash.txt').write_text('new\n'))
+        (self.repo / 'nix/hash.txt').write_text('fork\n')
+        self.base = self.commit('fork hash')
+        with self.assertRaisesRegex(ci.Blocked, 'local resolution'):
+            self.followed(target)
+
     def test_new_submodule_transport_is_not_imported(self):
         candidate = self.candidate(self.upstream('.gitmodules', '[submodule "x"]\n'))
         self.assertIsNone(ci.tree_bytes(self.repo, candidate, '.gitmodules', optional=True))
@@ -282,6 +339,15 @@ class PolicyTests(unittest.TestCase):
         policy['matrix'][0]['system'] = 'self-hosted'
         with self.assertRaises(ci.Blocked):
             ci.validate_policy(policy)
+
+    def test_upstream_paths_are_literal_and_cannot_release_control_files(self):
+        for path in ('nix/*.txt', '/nix/hash.txt', 'nix/../flake.nix', '.github/workflows/a.yml',
+                     '.fork-ci.json', 'flake.nix', 'flake.lock', 'src/main.go', '', 7):
+            policy = copy.deepcopy(POLICY)
+            policy['protected_paths'] = ['nix/**', 'flake.lock']
+            policy['upstream_paths'] = [path]
+            with self.subTest(path=path), self.assertRaises(ci.Blocked):
+                ci.validate_policy(policy)
 
     def test_explicit_author_is_required(self):
         policy = copy.deepcopy(POLICY)
