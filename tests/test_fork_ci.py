@@ -241,9 +241,46 @@ class MergeTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.base = start
                 target = self.hashes(change)
-                with self.assertRaisesRegex(ci.Blocked, 'plain merged file'):
+                with self.assertRaisesRegex(ci.Blocked, 'plain file'):
                     self.followed(target)
-                ci.git(self.repo, 'merge', '--abort')
+                self.assertEqual(ci.text(self.repo, 'status', '--porcelain'), '')
+
+    def test_upstream_path_parent_cannot_become_a_symlink(self):
+        import shutil
+
+        def change(repo):
+            shutil.rmtree(repo / 'nix')
+            (repo / 'nix').symlink_to('/tmp')
+        target = self.hashes(change)
+        with self.assertRaisesRegex(ci.Blocked, 'plain directory'):
+            self.followed(target)
+        self.assertEqual(ci.tree_bytes(self.repo, 'HEAD', 'nix/hash.txt'), b'old\n')
+
+    def test_branch_and_release_that_both_add_a_protected_file(self):
+        def change(repo):
+            (repo / 'nix/added.nix').write_text('one\n')
+            (repo / 'nix/hash.txt').write_text('one\n')
+        first = self.hashes(change)
+        ci.git(self.repo, 'checkout', '--detach', first)
+        (self.repo / 'nix/added.nix').write_text('two\n')
+        (self.repo / 'nix/hash.txt').write_text('two\n')
+        second = self.commit('upstream branch after the release')
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        policy = copy.deepcopy(POLICY)
+        policy.update(protected_paths=['nix/**'], upstream_paths=['nix/hash.txt'])
+        state = {'version': 1, 'upstream': 'example/project', 'track': 'both', 'branch': second, 'release': None}
+        candidate = ci.merge_candidate(self.repo, self.base, [first, second], policy, state)
+        self.assertEqual(ci.tree_bytes(self.repo, candidate, 'nix/hash.txt'), b'two\n')
+        self.assertIsNone(ci.tree_bytes(self.repo, candidate, 'nix/added.nix', optional=True))
+
+    def test_guard_sees_a_protected_file_renamed_away(self):
+        policy = copy.deepcopy(POLICY)
+        policy['protected_paths'] = ['nix/**']
+        ci.git(self.repo, 'checkout', '--detach', self.base)
+        ci.git(self.repo, 'mv', 'nix/package.nix', 'moved.nix')
+        head = self.commit('rename')
+        with self.assertRaisesRegex(ci.Blocked, 'nix/package.nix'):
+            ci.guard(self.repo, self.base, head, policy)
 
     def test_upstream_path_conflict_still_needs_a_person(self):
         target = self.hashes(lambda repo: (repo / 'nix/hash.txt').write_text('new\n'))
@@ -342,12 +379,19 @@ class PolicyTests(unittest.TestCase):
 
     def test_upstream_paths_are_literal_and_cannot_release_control_files(self):
         for path in ('nix/*.txt', '/nix/hash.txt', 'nix/../flake.nix', '.github/workflows/a.yml',
-                     '.fork-ci.json', 'flake.nix', 'flake.lock', 'src/main.go', '', 7):
+                     '.fork-ci.json', 'flake.nix', 'flake.lock', 'src/main.go', '', 7,
+                     ':(glob)nix/hash', 'nix/h\u00e4sh.txt', 'nix/.GIT/config', 'nix/-x'):
             policy = copy.deepcopy(POLICY)
             policy['protected_paths'] = ['nix/**', 'flake.lock']
             policy['upstream_paths'] = [path]
             with self.subTest(path=path), self.assertRaises(ci.Blocked):
                 ci.validate_policy(policy)
+
+    def test_history_exclusion_cannot_swallow_an_upstream_path(self):
+        policy = copy.deepcopy(POLICY)
+        policy.update(protected_paths=['*.txt'], upstream_paths=['nix/hash.txt'], history_exclude=['nix'])
+        with self.assertRaisesRegex(ci.Blocked, 'History exclusions'):
+            ci.validate_policy(policy)
 
     def test_explicit_author_is_required(self):
         policy = copy.deepcopy(POLICY)
