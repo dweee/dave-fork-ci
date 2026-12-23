@@ -15,6 +15,24 @@ import runpy
 
 CACHE_CONF = runpy.run_path(str(Path(__file__).with_name('cache-config.py')))['nix_config']()
 
+# Job containers share the runner host's UID range, and the image's builders use
+# the same UIDs (30001-30032) as the host's own Nix. Nix kills every process of a
+# UID when it takes or releases that builder, so a host build could end a build in
+# here, without an exit code or an out-of-memory record. Move the job's builders away.
+ISOLATE_BUILDERS = """mkdir -p /nix/var/nix/userpool
+for number in $(seq 1 32); do
+  user="nixbld$number"; legacy=$((30000 + number)); target=$((130000 + number))
+  current=$(id -u "$user")
+  [ "$current" = "$target" ] && continue
+  if [ "$current" != "$legacy" ] || getent passwd "$target" >/dev/null; then
+    echo "Cannot isolate $user: current UID $current, target UID $target" >&2
+    exit 1
+  fi
+  flock -n "/nix/var/nix/userpool/$legacy" usermod -u "$target" "$user"
+done
+"""
+
+
 def multiline(dumper, value):
     return dumper.represent_scalar('tag:yaml.org,2002:str', value, style='|' if '\n' in value else None)
 
@@ -339,6 +357,7 @@ def install(args):
                 return []
             return [{'name': 'Start isolated Determinate daemon', 'run':
                      "set -eu\nnix --version | grep -F 'Determinate Nix 3.24.1'\n"
+                     + ISOLATE_BUILDERS +
                      "env -u NIX_REMOTE nix-daemon > /tmp/nix-daemon.log 2>&1 &\n"
                      "daemon=$!\nfor n in $(seq 1 30); do [ -S /nix/var/nix/daemon-socket/socket ] && break; kill -0 $daemon; sleep 1; done\n"
                      "test -S /nix/var/nix/daemon-socket/socket\n"

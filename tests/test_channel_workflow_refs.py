@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -103,6 +104,11 @@ class ChannelWorkflowRefs(unittest.TestCase):
                     self.assertIn('eval-cores = 2', job['env']['NIX_CONFIG'])
                     self.assertEqual(len(steps), 1)
                     self.assertIn('env -u NIX_REMOTE nix-daemon', steps[0]['run'])
+                    # The builders must leave the host's UID range before the daemon starts.
+                    before, _, _ = steps[0]['run'].partition('env -u NIX_REMOTE nix-daemon')
+                    self.assertIn('usermod -u "$target" "$user"', before)
+                    self.assertIn('target=$((130000 + number))', before)
+                    subprocess.run(['bash', '-n'], input=steps[0]['run'], text=True, check=True)
                 else:
                     self.assertFalse(steps)
         self.assertGreater(changed, 0)
