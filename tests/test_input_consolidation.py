@@ -55,9 +55,18 @@ class Consolidation(unittest.TestCase):
         self.assertEqual(posts, [
             (self.rules, 'POST', '/repos/owner/tool/actions/workflows/native.yml/dispatches', {'ref': 'automation/input-updates-1'}),
             (self.rules, 'POST', '/repos/owner/tool/actions/workflows/pr-checks.yml/dispatches', {'ref': 'automation/input-updates-1'})])
-        with patch.object(a, 'api', return_value={'workflow_runs': [{'id': 1, 'conclusion': 'failure'}]}) as api:
+        with patch.object(a, 'api', return_value={'workflow_runs': [{'id': 1, 'conclusion': 'failure', 'head_sha': 'a' * 40, 'head_branch': 'automation/input-updates-1', 'event': 'workflow_dispatch', 'triggering_actor': {'login': 'github-actions[bot]'}}]}) as api:
             a.dispatch_input_checks(self.rules, '/repos/owner/tool', self.pr(1))
         self.assertEqual(api.call_count, 2)
+
+    def test_runs_by_others_do_not_suppress_a_dispatch(self):
+        base = {'id': 1, 'conclusion': 'success', 'head_sha': 'a' * 40, 'head_branch': 'automation/input-updates-1'}
+        others = [dict(base, event='workflow_dispatch', triggering_actor={'login': 'someone'}),
+                  dict(base, event='pull_request', triggering_actor={'login': 'github-actions[bot]'}),
+                  dict(base, event='workflow_dispatch', head_sha='b' * 40, triggering_actor={'login': 'github-actions[bot]'})]
+        with patch.object(a, 'api', return_value={'workflow_runs': others}) as api:
+            a.dispatch_input_checks(self.rules, '/repos/owner/tool', self.pr(1))
+        self.assertEqual(len([c for c in api.call_args_list if c.args[1] == 'POST']), 2)
 
     def test_the_required_pr_check_is_dispatched_even_when_not_listed_and_tolerates_old_installs(self):
         error = a.HTTPError('u', 422, 'no dispatch trigger', {}, None)
