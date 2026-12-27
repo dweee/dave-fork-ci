@@ -1035,10 +1035,6 @@ def release_ledger(rules):
         selected = set()
         roles = {}
         for channel in ['tested', 'stable']:
-            recent = [n for n in names if n.startswith('refs/tags/'+channel+'-')][:3]
-            selected.update(recent)
-            for number, name in enumerate(recent, 1):
-                roles[channel+'-recent-'+str(number)] = name.rsplit('-', 1)[-1]
             pointer = run('git', '-c', 'credential.helper=', 'ls-remote', rules['remote'], 'refs/heads/'+channel, env=env)
             if pointer:
                 selected.add('refs/tags/'+channel+'-'+pointer.split()[0])
@@ -1067,7 +1063,7 @@ def release_refs(rules):
 # deleted, under fixed role names, so the pinned set stays bounded: the
 # candidate being built plus the advertised and recent recovery releases.
 MANIFEST = re.compile(r'/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-release-roots')
-PIN_ROLES = ['tested', 'stable'] + [c + '-recent-' + str(n) for c in ['tested', 'stable'] for n in (1, 2, 3)]
+PIN_ROLES = ['tested', 'stable']
 
 
 def pin_name(rules, system, role):

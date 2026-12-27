@@ -154,8 +154,10 @@ def release_cron(repository):
 
 
 def updates_cron(repository):
-    _, _, offset, minute = schedule_slots(repository)
-    return f'{minute} ' + ','.join(str(offset + 6 * slot) for slot in range(4)) + ' * * *'
+    hour, _, offset, minute = schedule_slots(repository)
+    # Run once daily (staggered UTC hour) rather than 6-hourly to avoid runner queue storms.
+    daily_hour = (hour + offset + 3) % 24
+    return f'{minute} {daily_hour} * * *'
 
 
 UNACQUIRED_RETRY = '''set -euo pipefail

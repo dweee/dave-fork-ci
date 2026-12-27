@@ -806,9 +806,11 @@ class MergedReleaseTags(unittest.TestCase):
             git('tag','-a','tested-'+sha,'-m',json.dumps(base),env=dict(c.os.environ,GIT_COMMITTER_DATE='2020-01-01T00:00:00Z'))
             git('tag','-a','stable-'+sha,'-m',json.dumps(dict(base, retention={'x86_64-linux': manifest})),
                 env=dict(c.os.environ,GIT_COMMITTER_DATE='2020-01-02T00:00:00Z'))
+            git('branch','tested',sha)
+            git('branch','stable',sha)
             records, roles = c.release_ledger({'forge':'github','remote':repo.as_uri()})
         self.assertEqual(records[sha]['retention'], {'x86_64-linux': manifest})
-        self.assertEqual(roles, {'tested-recent-1': sha, 'stable-recent-1': sha})
+        self.assertEqual(roles, {'tested': sha, 'stable': sha})
 
     def test_a_merged_manifest_makes_an_extra_release_fatal_when_missing(self):
         t = ExpiredRetainedReleases
@@ -969,7 +971,7 @@ class ConflictingProofsOnOneCommit(unittest.TestCase):
         variants = c.record_variants(records[sha])
         self.assertEqual({v['tagChannel']: v['proofs']['x86_64-linux'] for v in variants}, {'tested': 'p'*64, 'stable': 'q'*64})
         self.assertEqual(records[sha]['retention'], {'x86_64-linux': self.MANIFEST})
-        self.assertEqual(set(roles), {'tested', 'stable', 'tested-recent-1', 'stable-recent-1'})
+        self.assertEqual(set(roles), {'tested', 'stable'})
 
     def test_pin_release_succeeds_for_a_new_candidate_and_uses_each_roles_own_manifest(self):
         other = '/nix/store/' + 'd'*32 + '-release-roots'
@@ -1351,17 +1353,16 @@ class RetentionPins(unittest.TestCase):
 
     def test_pin_names_are_fixed_roles_per_repository_and_system(self):
         self.assertEqual(c.pin_name(self.RULES, 'x86_64-linux', 'tested'), 'dweee-fixture.x86_64-linux.tested')
-        self.assertEqual(c.pin_name(self.RULES, 'aarch64-darwin', 'stable-recent-3'), 'dweee-fixture.aarch64-darwin.stable-recent-3')
+        self.assertEqual(c.pin_name(self.RULES, 'aarch64-darwin', 'stable'), 'dweee-fixture.aarch64-darwin.stable')
         for system, role in [('x86_64-linux', 'tested-recent-4'), ('x86_64-linux', 'arbitrary'), ('riscv64-linux', 'tested')]:
             with self.subTest(role=role), self.assertRaises(ValueError): c.pin_name(self.RULES, system, role)
 
     def test_recorded_manifests_become_role_pins_and_older_releases_are_reported(self):
         records = {'a'*40: {'retention': {'x86_64-linux': self.MANIFEST}}, 'b'*40: {'proofs': {}}}
-        roles = {'tested': 'a'*40, 'tested-recent-1': 'a'*40, 'stable': 'b'*40}
+        roles = {'tested': 'a'*40, 'stable': 'b'*40}
         with contextlib.redirect_stdout(io.StringIO()) as output:
             pins = c.retention_pins(self.RULES, 'x86_64-linux', records, roles)
-        self.assertEqual(pins, {'dweee-fixture.x86_64-linux.tested': self.MANIFEST,
-                                'dweee-fixture.x86_64-linux.tested-recent-1': self.MANIFEST})
+        self.assertEqual(pins, {'dweee-fixture.x86_64-linux.tested': self.MANIFEST})
         self.assertIn('stable predates retention manifests', output.getvalue())
         self.assertEqual(c.retention_pins(self.RULES, 'aarch64-linux', records, {'tested': 'a'*40}), {})
         with self.assertRaises(ValueError):
@@ -1423,11 +1424,9 @@ class RetentionSelection(unittest.TestCase):
             git('branch','tested',revisions[-1])
             git('branch','stable',revisions[0])
             records=c.release_refs({'forge':'github','remote':repo.as_uri()})
-            self.assertEqual(set(records),set(revisions[-3:]+[revisions[0]]))
+            self.assertEqual(set(records),{revisions[-1],revisions[0]})
             records,roles=c.release_ledger({'forge':'github','remote':repo.as_uri()})
-            self.assertEqual(roles,{'tested':revisions[-1],'stable':revisions[0],
-                                    'tested-recent-1':revisions[4],'tested-recent-2':revisions[3],
-                                    'tested-recent-3':revisions[2],'stable-recent-1':revisions[0]})
+            self.assertEqual(roles,{'tested':revisions[-1],'stable':revisions[0]})
             self.assertTrue(set(roles.values())<=set(records))
 
 
