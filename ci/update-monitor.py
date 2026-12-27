@@ -65,7 +65,7 @@ def discover(text):
     versions = list(re.finditer(r'\bversion\s*=\s*"([^"\n]+)"', text))
     def expand(value, position):
         earlier = [m.group(1) for m in versions if m.start() < position]
-        return value.replace('${version}', earlier[-1]) if earlier else value
+        return re.sub(r'\$\{(?:(?:finalAttrs|final)\.)?version\}', lambda _: earlier[-1], value) if earlier else value
     for match in re.finditer(r'https://github\.com/([\w.-]+)/([\w.-]+)/releases/download/([^/"\s]+)', text):
         result.append((match[1]+'/'+match[2], expand(match[3], match.start())))
     # Bound each source fetcher block. Interpolations may contain braces, so
@@ -116,6 +116,69 @@ def check_diagnostics(stdout, stderr, returncode, unchanged):
             'failedGroups': sorted(failed)}
 
 
+def declarations():
+    """Deliberate holds, must-match pins and unwatched files, each with a reason."""
+    value = json.loads((ROOT / 'ci/pin-holds.json').read_text())
+    if value.get('version') != 1:
+        raise ValueError('Unknown pin declarations')
+    for item in value['declarations']:
+        if (item.get('kind') not in {'held', 'must-match', 'external', 'unwatched'} or not item.get('reason')
+                or ('input' in item) == ('file' in item)):
+            raise ValueError('Invalid pin declaration')
+    return value['declarations']
+
+
+def declared(items, file, repository=None):
+    for item in items:
+        path = item.get('file')
+        if path and (file == path or path.endswith('/') and file.startswith(path)):
+            # "unwatched" explains an unreadable file; it never excuses a stale pin.
+            if repository is None:
+                return item
+            if item['kind'] != 'unwatched' and item.get('repository', repository) == repository:
+                return item
+    return None
+
+
+def handler_files():
+    """Map each pin file to the repository its handler follows (None: all of the file)."""
+    registry = ROOT / 'ci/package-updates.json'
+    if not registry.exists():
+        return {}
+    policy = json.loads(registry.read_text())
+    files = {path: None for entry in policy['handlers'].values() for path in entry['files']}
+    files.update({entry['file']: entry['repo'] for entry in policy.get('generic', {}).values()})
+    return files
+
+
+def classify(report, items, handled, inputs):
+    """Separate updates an updater or a declaration owns from those nobody does."""
+    report.update({'updating': [], 'held': [], 'stale': [], 'unclassified': [], 'undeclaredInputs': []})
+    for update in report['updates']:
+        for pin in update.get('pins', [update]):
+            file, repository = pin.get('file'), update.get('repository')
+            entry = {'file': file, 'repository': repository or pin.get('url'),
+                     'latest': update.get('latest', pin.get('latestHash'))}
+            item = declared(items, file, repository or '') if file else None
+            if file in handled and handled[file] in {None, repository}:
+                report['updating'].append(entry)
+            elif item:
+                report['held'].append({**entry, 'kind': item['kind'], 'reason': item['reason']})
+            else:
+                report['stale'].append(entry)
+    report['unclassified'] = sorted(file for file in report['manualReview']
+                                    if file not in handled and not declared(items, file))
+    reasons = {item['input'] for item in items if 'input' in item}
+    report['undeclaredInputs'] = sorted(
+        name for name, entry in inputs.items()
+        if re.search(r'/[0-9a-f]{40}$', entry['source']) and name not in reasons)
+    return report
+
+
+def failures(report):
+    return [name for name in ['errors', 'stale', 'unclassified', 'undeclaredInputs'] if report.get(name)]
+
+
 def scan():
     config = json.loads((ROOT / 'ci/update-monitor.json').read_text())
     files = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
@@ -156,8 +219,13 @@ def scan():
             report['errors'].append({'file': pin['file'], 'error': 'raw file check failed'})
     for repo, pins in sorted(findings.items()):
         try:
-            release = fetch('https://api.github.com/repos/' + repo + '/releases/latest')
-            latest = release['tag_name']
+            try:
+                latest = fetch('https://api.github.com/repos/' + repo + '/releases/latest')['tag_name']
+            except HTTPError as error:
+                # Without releases, commit pins are compared with the default branch.
+                if error.code != 404 or not all(re.fullmatch(r'[0-9a-f]{40}', p['pin']) for p in pins):
+                    raise
+                latest = fetch('https://api.github.com/repos/' + repo + '/commits?per_page=1')[0]['sha']
             report['checkedSources'].append(repo)
             different = []
             for pin in pins:
@@ -205,7 +273,12 @@ def scan():
         except (OSError, subprocess.SubprocessError):
             report['errors'].append({'command': command, 'error': 'check failed'})
     report['manualReview'] = sorted(set(report['manualReview']))
-    return report
+    # This helper is shared; only repositories that declare their holds enforce ownership.
+    if not (ROOT / 'ci/pin-holds.json').exists():
+        return report
+    tracking = ROOT / 'ci/tracking-inputs.json'
+    inputs = json.loads(tracking.read_text())['inputs'] if tracking.exists() else {}
+    return classify(report, declarations(), handler_files(), inputs)
 
 
 if __name__ == '__main__':
@@ -219,7 +292,13 @@ if __name__ == '__main__':
                 out.write('### Manual version monitoring\n\n' + json.dumps(report, indent=2).join(['```json\n', '\n```\n']))
         print(str(len(report['updates'])) + ' source update candidates; ' + str(len(report['errors'])) + ' failed checks; '
               + str(len(report['manualReview'])) + ' files require manual review')
-        sys.exit(1 if report['errors'] else 0)
+        for entry in report.get('stale', []):
+            print(f"::error file={entry['file']}::Stale and nobody is updating it: {entry['repository']} -> {entry['latest']}")
+        for name in report.get('unclassified', []):
+            print(f'::error file={name}::No updater reads this file and ci/pin-holds.json does not explain it')
+        for name in report.get('undeclaredInputs', []):
+            print(f'::error file=ci/pin-holds.json::Input {name} is pinned to a revision without a declared reason')
+        sys.exit(1 if failures(report) else 0)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         print('Version monitor failed; no current-version claim is available.', file=sys.stderr)
         sys.exit(1)
