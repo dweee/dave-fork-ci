@@ -430,7 +430,9 @@ def prepare(args):
         emit({'changed': 'false', 'fingerprint': PROGRESS['fingerprint'],
               'unchanged': {'run': seen.get('last_run'), 'fingerprint': PROGRESS['fingerprint'],
                             'number': seen['number'], 'body_sha256': seen['body_sha256']}})
-        return
+        # Skipping the work must not look like a sync: the run stays failed while it is blocked.
+        print('::error::Upstream sync is still blocked; see the open upstream sync issue.')
+        return 1
     step('check recorded upstream state')
     # Refuse rewound upstream branches or retagged releases once recorded.
     if previous:
@@ -660,7 +662,7 @@ def main():
     try:
         if args.phase in ('promote', 'gate') and (not SHA.fullmatch(args.base) or not SHA.fullmatch(args.candidate)):
             raise Blocked('Promotion requires exact revisions')
-        {'prepare': prepare, 'promote': promote, 'gate': gate, 'report': report}[args.phase](args)
+        status = {'prepare': prepare, 'promote': promote, 'gate': gate, 'report': report}[args.phase](args)
     except (Blocked, OSError, ValueError, KeyError, TypeError, urllib.error.URLError) as error:
         # Do not emit subprocess output, HTTP bodies or token-bearing values.
         message = str(error) if isinstance(error, Blocked) else 'invalid input or unavailable dependency'
@@ -676,7 +678,7 @@ def main():
             emit({'failure': sync_report.clean_failure(record, [os.environ.get('GH_TOKEN', '')])
                   | {k: record[k] for k in ('transient', 'base', 'fingerprint', 'upstream')}})
         return 1
-    return 0
+    return status or 0
 
 
 if __name__ == '__main__':
