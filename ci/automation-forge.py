@@ -23,7 +23,7 @@ ACTIVE_PHASE = 'startup'
 
 def phase(label):
     global ACTIVE_PHASE
-    if not re.fullmatch(r'[a-z-]+', label):
+    if not re.fullmatch(r'[a-z0-9-]+', label):
         raise ValueError('Invalid automation phase')
     ACTIVE_PHASE = label
     print('Repository automation phase: ' + label, flush=True)

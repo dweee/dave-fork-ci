@@ -6,7 +6,7 @@
   "update-inputs.py": "ce66ee5c77a8b731cee10390c4123b9e467cb376e2443343fdf724baaecfb66f",
   "update-monitor.py": "086a92bbb14a8a5db0dbd1c01f24a7b85790254af50491bb34df4017a6ceadea",
   "test-update-automation.py": "6d4e5a1d7d7617f6c01d6d45513287645af9f19cdc9afbfeaf3cc9471532384f",
-  "automation-forge.py": "b308da92ca3b77f9a804dc87849bfb407c80fc5501d9436a40f62be9501dca3b",
+  "automation-forge.py": "e18c9abdeabd69e83e37492dd0666ea3e929bf273af88bab18d86c16b59be4fb",
   "configure-niks3.py": "2820bbb9dd54f85040f1b79a6921f10632c397d154a26cedf5f5ab7ee4b1819b",
   "push-niks3.py": "00b247f3b4829d5965ce57ac55698739816a337974913aa43aa4361ca7f42609",
   "test-push-niks3.py": "ca2239a09fb2fb9862eb36d5b83cb93781b707771fc28b566fba8f1e999e0c37",
