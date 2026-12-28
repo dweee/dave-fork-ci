@@ -237,6 +237,33 @@ class ApiRetries(unittest.TestCase):
         posts = [c for c in calls if c[0] == 'POST']
         self.assertEqual(len(posts), 3)
 
+    def test_updater_app_dispatches_only_checks_without_a_pull_request_trigger(self):
+        rules = {'forge': 'github', 'repository': 'owner/tool', 'branch': 'main', 'updaterApp': True,
+                 'inputCheckWorkflows': ['native.yml', 'release.yml'],
+                 'requiredStatusChecks': [{'context': 'gate', 'workflow': 'gate.yml'}]}
+        pr = {'head': {'ref': 'automation/input-updates', 'sha': 'a' * 40}}
+        calls = []
+        def fake_api(r, method, endpoint, data=None, *, token=None):
+            calls.append((method, endpoint, token))
+            return {'workflow_runs': []}
+        with tempfile.TemporaryDirectory() as directory:
+            workflows = Path(directory) / '.github/workflows'
+            workflows.mkdir(parents=True)
+            for name in ('native.yml', 'gate.yml', 'pr-checks.yml'):
+                (workflows / name).write_text('on:\n  pull_request: {}\n  workflow_dispatch: {}\n')
+            (workflows / 'release.yml').write_text('on:\n  workflow_dispatch: {}\n')
+            with patch.object(a.channel, 'ROOT', Path(directory)), patch.object(a, 'api', side_effect=fake_api):
+                with patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
+                    # False: no dispatched result is bridged, the PR runs count themselves.
+                    self.assertFalse(a.dispatch_input_checks(rules, '/repos/owner/tool', pr))
+                self.assertEqual([c for c in calls if c[0] == 'POST'], [
+                    ('POST', '/repos/owner/tool/actions/workflows/release.yml/dispatches', 'actions-fixture')])
+                self.assertEqual({c[2] for c in calls}, {'actions-fixture'})
+                with patch.dict(a.os.environ):
+                    a.os.environ.pop('AUTOMATION_STATUS_TOKEN', None)
+                    with self.assertRaisesRegex(ValueError, 'Missing GitHub Actions token'):
+                        a.dispatch_input_checks(rules, '/repos/owner/tool', pr)
+
     def test_dispatch_input_checks_bounds_retries_and_fails_immediately_on_403(self):
         rules = {'forge': 'github', 'repository': 'owner/tool', 'branch': 'main', 'inputCheckWorkflows': ['native.yml']}
         pr = {'head': {'ref': 'automation/input-updates', 'sha': 'a' * 40}}

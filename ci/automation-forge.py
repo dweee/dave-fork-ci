@@ -167,16 +167,33 @@ def required_status_checks(rules):
     return [(check['context'], check['workflow']) for check in checks]
 
 
+def runs_on_pull_request(workflow):
+    path = channel.ROOT / '.github/workflows' / workflow
+    return path.is_file() and re.search(r'^  pull_request:', path.read_text(), re.MULTILINE) is not None
+
+
 def dispatch_input_checks(rules, prefix, pr):
     if rules['forge'] != 'github':
         return
     branch, sha = pr['head']['ref'], pr['head']['sha']
     required = [workflow for _, workflow in required_status_checks(rules)]
     configured = list(dict.fromkeys([*rules.get('inputCheckWorkflows', []), *required]))
-    # A bot-authored pull_request run requires approval. Dispatch the same
-    # checks on the exact update branch without waiting for that approval.
+    workflows = configured + ([] if PR_CHECKS in configured else [PR_CHECKS])
+    auth = {}
+    if rules.get('updaterApp'):
+        # The updater App's pushes start pull_request workflows without approval,
+        # and those runs satisfy the ruleset themselves. Dispatch only the checks
+        # that have no pull_request trigger, with the job token: the App itself
+        # holds no Actions permission.
+        workflows = [workflow for workflow in configured if not runs_on_pull_request(workflow)]
+        token = os.environ.get('AUTOMATION_STATUS_TOKEN')
+        if workflows and not token:
+            raise ValueError('Missing GitHub Actions token')
+        auth = {'token': token}
+    # Without the App, a bot-authored pull_request run requires approval. Dispatch
+    # the same checks on the exact update branch without waiting for that approval.
     pr_checks = False
-    for workflow in configured + ([] if PR_CHECKS in configured else [PR_CHECKS]):
+    for workflow in workflows:
         if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
             raise ValueError('Invalid input check workflow')
         endpoint = prefix + '/actions/workflows/' + workflow
@@ -187,12 +204,12 @@ def dispatch_input_checks(rules, prefix, pr):
         try:
             delays = iter(API_RETRY_DELAYS)
             while True:
-                runs = api(rules, 'GET', runs_endpoint)
+                runs = api(rules, 'GET', runs_endpoint, **auth)
                 if any(run.get('conclusion') not in NEVER_RAN for run in runs.get('workflow_runs') or []):
                     break
                 phase('dispatch-input-checks')
                 try:
-                    api(rules, 'POST', endpoint + '/dispatches', {'ref': branch})
+                    api(rules, 'POST', endpoint + '/dispatches', {'ref': branch}, **auth)
                     break
                 except (HTTPError, URLError, OSError) as error:
                     delay = next(delays, None)
@@ -203,7 +220,7 @@ def dispatch_input_checks(rules, prefix, pr):
                     print('Retrying dispatch after a transient API failure in ' + str(delay) + 's',
                           file=sys.stderr, flush=True)
                     time.sleep(delay)
-            if workflow == PR_CHECKS:
+            if workflow == PR_CHECKS and not rules.get('updaterApp'):
                 pr_checks = True
         except HTTPError as error:
             error.close()
