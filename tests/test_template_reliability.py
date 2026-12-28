@@ -300,8 +300,16 @@ class Installer(unittest.TestCase):
         sched = workflows['scheduled-updates.yml']
         self.assertEqual(sched['permissions'], {'contents': 'read'})
         self.assertEqual(sched['jobs']['monitor']['permissions'], {'contents': 'read', 'issues': 'write'})
-        self.assertEqual(sched['jobs']['inputs']['permissions'],
+        # The job that evaluates new inputs cannot write; the one that writes evaluates nothing.
+        self.assertEqual(sched['jobs']['inputs']['permissions'], {'contents': 'read'})
+        self.assertNotIn('UPDATE_TOKEN', json.dumps(sched['jobs']['inputs']))
+        publisher = sched['jobs']['publish_inputs']
+        self.assertEqual(publisher['permissions'],
                          {'contents': 'write', 'pull-requests': 'write', 'actions': 'write', 'statuses': 'write'})
+        self.assertNotIn('environment', publisher)
+        runs = [step.get('run', '') for step in publisher['steps']]
+        self.assertLess(next(i for i, run in enumerate(runs) if 'verify-inputs' in run),
+                        next(i for i, run in enumerate(runs) if 'automation-forge.py inputs' in run))
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

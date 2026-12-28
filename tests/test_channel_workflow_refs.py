@@ -17,6 +17,7 @@ spec.loader.exec_module(installer)
 def matches(expression, event, ref):
     expression = expression.removeprefix('${{ ').removesuffix(' }}')
     expression = expression.replace('github.event_name', repr(event)).replace('github.ref', repr(ref))
+    expression = expression.replace('needs.inputs.outputs.changed', repr('true'))
     return eval(expression.replace('&&', ' and ').replace('||', ' or '),
                 {'__builtins__': {}, 'format': lambda pattern, value: pattern.format(value)})
 
