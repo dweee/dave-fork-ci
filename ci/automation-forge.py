@@ -165,7 +165,10 @@ def dispatch_input_checks(rules, prefix, pr):
         if not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
             raise ValueError('Invalid input check workflow')
         endpoint = prefix + '/actions/workflows/' + workflow
-        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=1' + ('&event=workflow_dispatch' if workflow == PR_CHECKS else '')
+        # A bot PR's unapproved pull_request run has run nothing; only a dispatched
+        # run of these two counts as their checks.
+        own_runs = workflow in {PR_CHECKS, 'package-updates.yml'}
+        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=1' + ('&event=workflow_dispatch' if own_runs else '')
         try:
             delays = iter(API_RETRY_DELAYS)
             while True:
