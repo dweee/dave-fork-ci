@@ -651,10 +651,18 @@ class InputUpdatePR(unittest.TestCase):
 
 
 class InputStatus(unittest.TestCase):
+    def test_a_cancelled_newest_run_is_replaced_on_the_same_branch(self):
+        rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
+        runs = [{'id': 1, 'conclusion': 'success'}, {'id': 2, 'conclusion': 'cancelled'}]
+        with patch.object(a, 'api', side_effect=[{'workflow_runs': runs}, None]) as api:
+            a.dispatch_input_checks(rules, '/repos/o/r', {'head': {'ref': a.INPUT_BRANCH, 'sha': 'a' * 40}})
+        self.assertIn('&branch=automation%2Finput-updates', api.call_args_list[0].args[2])
+        self.assertEqual(api.call_args.args[1], 'POST')
+
     def test_status_is_bound_to_the_current_successful_dispatch(self):
         head = 'a' * 40
         rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
-        run = {'id': 23, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
+        run = {'id': 23, 'run_attempt': 2, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
                'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success'}
         job = {'name': 'test', 'head_sha': head, 'conclusion': 'success'}
         pr = {'state': 'open', 'body': a.INPUT_MARKER, 'base': {'ref': 'main'},
@@ -664,6 +672,7 @@ class InputStatus(unittest.TestCase):
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
             a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)
         self.assertIn('pr-checks.yml/runs?head_sha=' + head, api.call_args_list[0].args[2])
+        self.assertIn('/actions/runs/23/attempts/2/jobs', api.call_args_list[1].args[2])
         self.assertEqual(api.call_args.args[1:3], ('POST', '/repos/o/r/statuses/' + head))
         self.assertEqual(api.call_args.kwargs['token'], 'actions-fixture')
         self.assertEqual(api.call_args.args[3]['target_url'], 'https://github.com/o/r/actions/runs/23')
@@ -671,18 +680,26 @@ class InputStatus(unittest.TestCase):
     def test_wrong_head_failed_job_and_moved_pr_cannot_publish(self):
         head = 'a' * 40
         rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
-        run = {'id': 23, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
+        run = {'id': 23, 'run_attempt': 2, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
                'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success'}
         job = {'name': 'test', 'head_sha': head, 'conclusion': 'success'}
+        pr = {'state': 'open', 'body': a.INPUT_MARKER, 'base': {'ref': 'main'},
+              'head': {'ref': a.INPUT_BRANCH, 'sha': head, 'repo': {'full_name': 'o/r'}}}
+        newer = dict(run, id=24)
         for replies in (
-                [{'workflow_runs': [dict(run, head_sha='b' * 40)]}],
-                [{'workflow_runs': [run]}, {'jobs': [dict(job, conclusion='failure')]}],
+                [{'workflow_runs': [dict(run, head_sha='b' * 40)]}, pr, None],
+                [{'workflow_runs': [run]}, {'jobs': [dict(job, conclusion='failure')]}, pr, None],
+                # A newer cancelled, running or failed run hides the older success.
+                [{'workflow_runs': [dict(newer, conclusion='cancelled'), run]}, pr, None],
+                [{'workflow_runs': [dict(newer, status='in_progress', conclusion=None), run]}, pr, None],
+                [{'workflow_runs': [run, dict(newer, conclusion='failure')]}, pr, None],
         ):
             with patch.object(a, 'api', side_effect=replies) as api, \
                     patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
                 with self.assertRaises(ValueError):
                     a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)
-                self.assertTrue(all(call.args[1] == 'GET' for call in api.call_args_list))
+                posts = [call.args[3]['state'] for call in api.call_args_list if call.args[1] == 'POST']
+                self.assertEqual(posts, ['failure'])
         with patch.object(a, 'api', side_effect=[{'workflow_runs': [run]}, {'jobs': [job]},
                                                 {'state': 'closed'}]) as api, \
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):

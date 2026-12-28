@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 sys.dont_write_bytecode = True  # see release-channel.py
@@ -183,12 +184,14 @@ def dispatch_input_checks(rules, prefix, pr):
         # A bot PR's unapproved pull_request run has run nothing; only a dispatched
         # run of these two counts as their checks.
         own_runs = workflow in {PR_CHECKS, 'package-updates.yml', *required}
-        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=20' + ('&event=workflow_dispatch' if own_runs else '')
+        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=20' + (
+            '&event=workflow_dispatch&branch=' + quote(branch, safe='') if own_runs else '')
         try:
             delays = iter(API_RETRY_DELAYS)
             while True:
-                runs = api(rules, 'GET', runs_endpoint)
-                if any(run.get('conclusion') not in NEVER_RAN for run in runs.get('workflow_runs') or []):
+                runs = api(rules, 'GET', runs_endpoint).get('workflow_runs') or []
+                newest = max(runs, key=lambda run: run['id'], default=None)
+                if newest and newest.get('conclusion') not in NEVER_RAN:
                     break
                 phase('dispatch-input-checks')
                 try:
@@ -220,6 +223,24 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
     token = os.environ.get('AUTOMATION_STATUS_TOKEN')
     if not token:
         raise ValueError('Missing GitHub Actions status token')
+
+    def post(context, state, description, run=None):
+        live = api(rules, 'GET', prefix + '/pulls/' + str(number))
+        if (live.get('state') != 'open' or not input_pr(rules, live)
+                or live.get('head', {}).get('sha') != head):
+            return False
+        phase('publish-input-check')
+        data = {'context': context, 'state': state, 'description': description}
+        if run:
+            data['target_url'] = 'https://github.com/' + rules['repository'] + '/actions/runs/' + str(run['id'])
+        api(rules, 'POST', prefix + '/statuses/' + head, data, token=token)
+        return True
+
+    def reject(context, message, run=None):
+        # An earlier success on this head must not outlive a newer result.
+        post(context, 'failure', 'Not passed on the exact input update head', run)
+        raise ValueError(message)
+
     for context, workflow in [('test', PR_CHECKS), *required_status_checks(rules)]:
         phase('wait-input-check')
         endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
@@ -227,31 +248,27 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
         deadline = time.monotonic() + timeout
         while True:
             runs = api(rules, 'GET', endpoint)['workflow_runs']
-            run = next((run for run in runs if run.get('head_sha') == head
-                        and run.get('head_branch') == INPUT_BRANCH
-                        and run.get('event') == 'workflow_dispatch'
-                        and run.get('conclusion') not in NEVER_RAN), None)
-            if run and run.get('status') == 'completed':
+            # Only the newest run counts. A cancelled one is waited out in case its
+            # replacement is not listed yet; it never falls back to an older run.
+            run = max((run for run in runs if run.get('head_sha') == head
+                       and run.get('head_branch') == INPUT_BRANCH
+                       and run.get('event') == 'workflow_dispatch'), key=lambda run: run['id'], default=None)
+            if run and run.get('status') == 'completed' and run.get('conclusion') not in NEVER_RAN:
                 break
             if time.monotonic() >= deadline:
-                raise ValueError('Timed out waiting for the input update ' + context)
+                reject(context, 'Timed out waiting for the input update ' + context, run)
             time.sleep(20)
         if run.get('conclusion') != 'success':
-            raise ValueError('The input update check workflow did not pass: ' + context)
-        jobs = api(rules, 'GET', prefix + '/actions/runs/' + str(run['id']) + '/jobs?per_page=100')['jobs']
+            reject(context, 'The input update check workflow did not pass: ' + context, run)
+        # Read the jobs of the attempt just judged, not of a rerun started since.
+        jobs = api(rules, 'GET', prefix + '/actions/runs/' + str(run['id']) + '/attempts/'
+                   + str(run['run_attempt']) + '/jobs?per_page=100')['jobs']
         passed = [job for job in jobs if job.get('name') == context and job.get('head_sha') == head]
         # A skipped or missing job ran nothing and is never reported as success.
         if len(passed) != 1 or passed[0].get('conclusion') != 'success':
-            raise ValueError('The ' + context + ' job did not pass on the input update head')
-        live = api(rules, 'GET', prefix + '/pulls/' + str(number))
-        if (live.get('state') != 'open' or not input_pr(rules, live)
-                or live.get('head', {}).get('sha') != head):
+            reject(context, 'The ' + context + ' job did not pass on the input update head', run)
+        if not post(context, 'success', 'Passed on the exact input update head', run):
             return
-        phase('publish-input-check')
-        api(rules, 'POST', prefix + '/statuses/' + head, {
-            'context': context, 'state': 'success', 'description': 'Passed on the exact input update head',
-            'target_url': 'https://github.com/' + rules['repository'] + '/actions/runs/' + str(run['id']),
-        }, token=token)
 
 
 def open_input_prs(rules, prefix):
