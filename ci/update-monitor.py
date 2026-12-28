@@ -84,6 +84,55 @@ def raw_file_pins(text):
             if '$' not in m[1] and urlsplit(m[1]).path.endswith(('.yaml', '.yml', '.json', '.nix', '.py', '.sh', '.txt', '.toml', '.patch', '.lua', '.js'))]
 
 
+# A call of a source fetcher. Argument lists, `inherit` and prose mentions are not calls.
+FETCH_CALL = re.compile(r'(?<![\w.-])(?:[\w-]+\.)*(fetchurl|fetchgit|fetchzip|fetchPypi|fetchFrom[A-Za-z]+)'
+                        r'(?![\w\'-])(?=\s*[{(]|[ \t]+[A-Za-z_])')
+FETCH_URL = re.compile(r'"(?:url|urls)"\s*:\s*(?:\[\s*)?"(https://[^"]*)"')
+
+
+def block(text, start):
+    """The brace-delimited argument starting at `start`, or None for any other argument."""
+    opening = re.compile(r'\s*\{').match(text, start)
+    if not opening:
+        return None
+    depth = 0
+    for index in range(opening.end() - 1, len(text)):
+        depth += {'{': 1, '}': -1}.get(text[index], 0)
+        if not depth:
+            return text[opening.end() - 1:index + 1]
+    return None
+
+
+def readable(refs):
+    return bool(refs) and all(re.fullmatch(r'[\w.+-]+', ref) for _, ref in refs)
+
+
+def unreadable(text):
+    """Every fetcher whose pin discovery cannot read, one entry each.
+
+    A readable neighbour in the same file says nothing about these.
+    """
+    result = []
+    code = re.sub(r'(?m)^([ \t]*)#.*$', r'\1', text)
+    # `inherit a fetchurl b;` names fetchers without calling them.
+    code = re.sub(r'\binherit\b(?!\s*\()[^;{}]*;', lambda m: re.sub(r'[^\n]', ' ', m[0]), code)
+    for match in FETCH_CALL.finditer(code):
+        argument = block(code, match.end())
+        if argument is not None:
+            versions = re.findall(r'\bversion\s*=\s*"([^"\n]+)"', code[:match.start()])
+            context = f'version = "{versions[-1]}";\n' if versions else ''
+            # The block's own version wins over an earlier one.
+            call = context + match[1] + ' ' + argument
+            if readable(discover(call)) or raw_file_pins(argument):
+                continue
+        result.append({'fetcher': match[1], 'line': code.count('\n', 0, match.start()) + 1})
+    for match in FETCH_URL.finditer(code):
+        url = match[1]
+        if '$' in url or not (discover(url) or re.match(r'https://(?:raw|gist)\.githubusercontent\.com/', url)):
+            result.append({'fetcher': 'url', 'line': code.count('\n', 0, match.start()) + 1})
+    return result
+
+
 def file_hash(url):
     parsed = urlsplit(url)
     if (parsed.scheme != 'https' or parsed.hostname not in {'raw.githubusercontent.com', 'gist.githubusercontent.com'}
@@ -123,6 +172,7 @@ def declarations():
         raise ValueError('Unknown pin declarations')
     for item in value['declarations']:
         if (item.get('kind') not in {'held', 'must-match', 'external', 'unwatched'} or not item.get('reason')
+                or not isinstance(item.get('unreadable', 1), int) or item.get('unreadable', 1) < 0
                 or ('input' in item) == ('file' in item)):
             raise ValueError('Invalid pin declaration')
     return value['declarations']
@@ -151,6 +201,24 @@ def handler_files():
     return files
 
 
+def unexplained(report, items, handled, file):
+    """Whether a file has more unreadable fetchers than handlers and declarations account for."""
+    count = sum(entry['file'] == file for entry in report.get('unreadable', [])) or 1
+    covered = 0
+    if file in handled:
+        if handled[file] is None:
+            return False  # a dedicated handler regenerates the whole file
+        # A generic handler owns one pin; it explains a fetcher only if that pin is unreadable.
+        covered += 0 if (file, handled[file]) in report.get('readPins', []) else 1
+    for item in items:
+        path = item.get('file')
+        if path == file:
+            covered += item.get('unreadable', 1)
+        elif path and path.endswith('/') and file.startswith(path):
+            return False  # an explicit statement about the whole directory
+    return count > covered
+
+
 def classify(report, items, handled, inputs):
     """Separate updates an updater or a declaration owns from those nobody does."""
     report.update({'updating': [], 'held': [], 'stale': [], 'unclassified': [], 'undeclaredInputs': []})
@@ -166,8 +234,11 @@ def classify(report, items, handled, inputs):
                 report['held'].append({**entry, 'kind': item['kind'], 'reason': item['reason']})
             else:
                 report['stale'].append(entry)
-    report['unclassified'] = sorted(file for file in report['manualReview']
-                                    if file not in handled and not declared(items, file))
+    report['unclassified'] = sorted(file for file in set(report['manualReview'])
+                                    if unexplained(report, items, handled, file))
+    # Explained fetchers stay out of the report, which has to fit in one issue.
+    report['unreadable'] = [entry for entry in report.get('unreadable', []) if entry['file'] in report['unclassified']]
+    report.pop('readPins', None)
     reasons = {item['input'] for item in items if 'input' in item}
     report['undeclaredInputs'] = sorted(
         name for name, entry in inputs.items()
@@ -182,7 +253,7 @@ def failures(report):
 def scan():
     config = json.loads((ROOT / 'ci/update-monitor.json').read_text())
     files = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
-    findings, unclassified, raw_pins = {}, [], []
+    findings, unclassified, raw_pins, opaque = {}, [], [], []
     for name in files:
         if not name or not name.endswith(('.nix', '.json', '.toml', '.yaml', '.yml')):
             continue
@@ -205,9 +276,10 @@ def scan():
                 unclassified.append(name)
             else:
                 findings.setdefault(repo, []).append({'file': name, 'pin': ref})
-        if re.search(r'fetchurl|fetchgit|fetchFrom|"(?:url|urls)"\s*:\s*(?:\[\s*)?"https://', text) and not refs:
+        for entry in unreadable(text):
+            opaque.append({'file': name, **entry})
             unclassified.append(name)
-    report = {'version': 1, 'updates': [], 'errors': [], 'manualReview': sorted(unclassified),
+    report = {'version': 1, 'updates': [], 'errors': [], 'manualReview': sorted(unclassified), 'unreadable': opaque,
               'checkedSources': [], 'customChecks': []}
     for pin in raw_pins:
         try:
@@ -273,8 +345,10 @@ def scan():
         except (OSError, subprocess.SubprocessError):
             report['errors'].append({'command': command, 'error': 'check failed'})
     report['manualReview'] = sorted(set(report['manualReview']))
+    report['readPins'] = [(pin['file'], repo) for repo, pins in findings.items() for pin in pins]
     # This helper is shared; only repositories that declare their holds enforce ownership.
     if not (ROOT / 'ci/pin-holds.json').exists():
+        del report['unreadable'], report['readPins']
         return report
     tracking = ROOT / 'ci/tracking-inputs.json'
     inputs = json.loads(tracking.read_text())['inputs'] if tracking.exists() else {}
@@ -295,7 +369,10 @@ if __name__ == '__main__':
         for entry in report.get('stale', []):
             print(f"::error file={entry['file']}::Stale and nobody is updating it: {entry['repository']} -> {entry['latest']}")
         for name in report.get('unclassified', []):
-            print(f'::error file={name}::No updater reads this file and ci/pin-holds.json does not explain it')
+            lines = [f"{entry['fetcher']} at line {entry['line']}" for entry in report['unreadable']
+                     if entry['file'] == name]
+            print(f'::error file={name}::Unreadable pins that no handler or declaration accounts for: '
+                  + ', '.join(lines or ['release lookup']))
         for name in report.get('undeclaredInputs', []):
             print(f'::error file=ci/pin-holds.json::Input {name} is pinned to a revision without a declared reason')
         sys.exit(1 if failures(report) else 0)
