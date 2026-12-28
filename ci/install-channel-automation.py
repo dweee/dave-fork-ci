@@ -629,12 +629,14 @@ def install(args):
             publisher['steps'] = checkout()+[
                 {'name': 'Download the pins resolved by this run', 'env': {'GH_TOKEN': expr('github.token')},
                  'run': 'gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name input-proposal --dir "$RUNNER_TEMP/input"'},
+                {'name': 'Verify that only pins changed',
+                 'run': python('ci/automation-forge.py verify-inputs --proposal "$RUNNER_TEMP/input/input-proposal.json"')},
                 {'name': 'Mint the updater App token', 'id': 'app', 'uses': APP_TOKEN,
                  'with': {'client-id': expr('vars.UPDATER_APP_CLIENT_ID'),
                           'private-key': expr('secrets.UPDATER_APP_PRIVATE_KEY'),
                           'permission-contents': 'write', 'permission-pull-requests': 'write',
                           'permission-checks': 'read', 'permission-statuses': 'read'}},
-                {'name': 'Verify the pins and open or update the PR',
+                {'name': 'Open or update the PR',
                  'env': {'AUTOMATION_TOKEN': expr('steps.app.outputs.token'),
                          'AUTOMATION_STATUS_TOKEN': expr('github.token')},
                  'run': python('ci/automation-forge.py inputs --proposal "$RUNNER_TEMP/input/input-proposal.json"')}]
