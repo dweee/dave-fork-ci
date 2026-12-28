@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 sys.dont_write_bytecode = True  # see release-channel.py
@@ -169,7 +170,22 @@ def required_status_checks(rules):
 
 def runs_on_pull_request(workflow):
     path = channel.ROOT / '.github/workflows' / workflow
-    return path.is_file() and re.search(r'^  pull_request:', path.read_text(), re.MULTILINE) is not None
+    return path.is_file() and re.search(r"""^  pull_request:|^['"]?on['"]?:.*\bpull_request\b""",
+                                        path.read_text(), re.MULTILINE) is not None
+
+
+def pull_request_checks_started(rules, prefix, head):
+    """False when a required workflow has no pull_request run, or only an unapproved or cancelled one."""
+    token = os.environ.get('AUTOMATION_STATUS_TOKEN')
+    if not token:
+        raise ValueError('Missing GitHub Actions token')
+    for workflow in dict.fromkeys([PR_CHECKS, *(workflow for _, workflow in required_status_checks(rules))]):
+        runs = api(rules, 'GET', prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
+                   + '&event=pull_request&per_page=20', token=token).get('workflow_runs') or []
+        newest = max(runs, key=lambda run: run['id'], default=None)
+        if not newest or newest.get('conclusion') in NEVER_RAN:
+            return False
+    return True
 
 
 def dispatch_input_checks(rules, prefix, pr):
@@ -200,12 +216,14 @@ def dispatch_input_checks(rules, prefix, pr):
         # A bot PR's unapproved pull_request run has run nothing; only a dispatched
         # run of these two counts as their checks.
         own_runs = workflow in {PR_CHECKS, 'package-updates.yml', *required}
-        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=20' + ('&event=workflow_dispatch' if own_runs else '')
+        runs_endpoint = endpoint + '/runs?head_sha=' + sha + '&per_page=20' + (
+            '&event=workflow_dispatch&branch=' + quote(branch, safe='') if own_runs else '')
         try:
             delays = iter(API_RETRY_DELAYS)
             while True:
-                runs = api(rules, 'GET', runs_endpoint, **auth)
-                if any(run.get('conclusion') not in NEVER_RAN for run in runs.get('workflow_runs') or []):
+                runs = api(rules, 'GET', runs_endpoint, **auth).get('workflow_runs') or []
+                newest = max(runs, key=lambda run: run['id'], default=None)
+                if newest and newest.get('conclusion') not in NEVER_RAN:
                     break
                 phase('dispatch-input-checks')
                 try:
@@ -237,6 +255,24 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
     token = os.environ.get('AUTOMATION_STATUS_TOKEN')
     if not token:
         raise ValueError('Missing GitHub Actions status token')
+
+    def post(context, state, description, run=None):
+        live = api(rules, 'GET', prefix + '/pulls/' + str(number))
+        if (live.get('state') != 'open' or not input_pr(rules, live)
+                or live.get('head', {}).get('sha') != head):
+            return False
+        phase('publish-input-check')
+        data = {'context': context, 'state': state, 'description': description}
+        if run:
+            data['target_url'] = 'https://github.com/' + rules['repository'] + '/actions/runs/' + str(run['id'])
+        api(rules, 'POST', prefix + '/statuses/' + head, data, token=token)
+        return True
+
+    def reject(context, message, run=None):
+        # An earlier success on this head must not outlive a newer result.
+        post(context, 'failure', 'Not passed on the exact input update head', run)
+        raise ValueError(message)
+
     for context, workflow in [('test', PR_CHECKS), *required_status_checks(rules)]:
         phase('wait-input-check')
         endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
@@ -244,31 +280,27 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
         deadline = time.monotonic() + timeout
         while True:
             runs = api(rules, 'GET', endpoint)['workflow_runs']
-            run = next((run for run in runs if run.get('head_sha') == head
-                        and run.get('head_branch') == INPUT_BRANCH
-                        and run.get('event') == 'workflow_dispatch'
-                        and run.get('conclusion') not in NEVER_RAN), None)
-            if run and run.get('status') == 'completed':
+            # Only the newest run counts. A cancelled one is waited out in case its
+            # replacement is not listed yet; it never falls back to an older run.
+            run = max((run for run in runs if run.get('head_sha') == head
+                       and run.get('head_branch') == INPUT_BRANCH
+                       and run.get('event') == 'workflow_dispatch'), key=lambda run: run['id'], default=None)
+            if run and run.get('status') == 'completed' and run.get('conclusion') not in NEVER_RAN:
                 break
             if time.monotonic() >= deadline:
-                raise ValueError('Timed out waiting for the input update ' + context)
+                reject(context, 'Timed out waiting for the input update ' + context, run)
             time.sleep(20)
         if run.get('conclusion') != 'success':
-            raise ValueError('The input update check workflow did not pass: ' + context)
-        jobs = api(rules, 'GET', prefix + '/actions/runs/' + str(run['id']) + '/jobs?per_page=100')['jobs']
+            reject(context, 'The input update check workflow did not pass: ' + context, run)
+        # Read the jobs of the attempt just judged, not of a rerun started since.
+        jobs = api(rules, 'GET', prefix + '/actions/runs/' + str(run['id']) + '/attempts/'
+                   + str(run['run_attempt']) + '/jobs?per_page=100')['jobs']
         passed = [job for job in jobs if job.get('name') == context and job.get('head_sha') == head]
         # A skipped or missing job ran nothing and is never reported as success.
         if len(passed) != 1 or passed[0].get('conclusion') != 'success':
-            raise ValueError('The ' + context + ' job did not pass on the input update head')
-        live = api(rules, 'GET', prefix + '/pulls/' + str(number))
-        if (live.get('state') != 'open' or not input_pr(rules, live)
-                or live.get('head', {}).get('sha') != head):
+            reject(context, 'The ' + context + ' job did not pass on the input update head', run)
+        if not post(context, 'success', 'Passed on the exact input update head', run):
             return
-        phase('publish-input-check')
-        api(rules, 'POST', prefix + '/statuses/' + head, {
-            'context': context, 'state': 'success', 'description': 'Passed on the exact input update head',
-            'target_url': 'https://github.com/' + rules['repository'] + '/actions/runs/' + str(run['id']),
-        }, token=token)
 
 
 def open_input_prs(rules, prefix):
@@ -424,6 +456,44 @@ def schedule_input_merge(rules, prefix, pr):
     print('Update PR ' + str(pr['number']) + ' merges when its required checks pass')
 
 
+def export_inputs(output):
+    """Write the resolved pins as data, for a publisher that evaluates nothing."""
+    phase('export-input-pins')
+    names = channel.run('git', 'diff', '--name-only', '--', *INPUT_FILES).splitlines()
+    Path(output).write_text(json.dumps({'base': channel.run('git', 'rev-parse', 'HEAD^{commit}'),
+                                        'files': {name: (channel.ROOT / name).read_text() for name in names}}))
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+            stream.write('changed=' + ('true' if names else 'false') + '\n')
+
+
+def apply_input_proposal(path):
+    """Apply another job's pins to this clean checkout, refusing anything but pin changes."""
+    phase('verify-input-proposal')
+    path = Path(path)
+    if path.is_symlink() or path.stat().st_size > 8 * 1024 * 1024:
+        raise ValueError('Invalid input proposal')
+    proposal = json.loads(path.read_text())
+    if not isinstance(proposal, dict) or set(proposal) != {'base', 'files'} or not isinstance(proposal['files'], dict):
+        raise ValueError('Invalid input proposal')
+    base, files = channel.run('git', 'rev-parse', 'HEAD^{commit}'), proposal['files']
+    if proposal['base'] != base or channel.run('git', 'status', '--porcelain', '--untracked-files=no'):
+        raise ValueError('The input proposal is for another revision')
+    for name, text in files.items():
+        target = channel.ROOT / name
+        if name not in INPUT_FILES or not isinstance(text, str) or target.is_symlink() or not target.is_file():
+            raise ValueError('The input proposal changes more than pins')
+    if not files:
+        return
+    for name, text in files.items():
+        (channel.ROOT / name).write_text(text)
+    channel.run('git', 'add', '--', *files)
+    candidate = channel.run('git', *INPUT_COMMIT, 'commit-tree', channel.run('git', 'write-tree'), '-p', base, '-m', 'candidate')
+    channel.run('git', 'reset', '-q')
+    if not input_branch_is_pin_only(base, candidate):
+        raise ValueError('The input proposal changes more than pins')
+
+
 def inputs(rules):
     phase('inspect-input-diff')
     changed = channel.run('git', 'diff', '--name-only', '--', *INPUT_FILES)
@@ -450,7 +520,11 @@ def inputs(rules):
                 if (live.get('state') != 'open' or not input_pr(rules, live)
                         or live.get('head', {}).get('sha') != head):
                     raise ValueError('Preserving input PR whose head changed during verification')
-            if head and proposes_staged_pins(head):
+            # An update PR from before the App, or one whose runs were cancelled, gets
+            # its checks from a fresh push of the same pins on the current base.
+            unchecked = bool(rules.get('updaterApp') and current and head
+                             and not pull_request_checks_started(rules, prefix, head))
+            if head and proposes_staged_pins(head) and not unchecked:
                 print('The update PR already proposes these pins')
             elif current and head and checks_still_running(rules, prefix, head):
                 print('Leaving update PR ' + str(current['number']) + ' to finish its checks')
@@ -488,11 +562,22 @@ def inputs(rules):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['report', 'inputs'])
+    parser.add_argument('action', choices=['report', 'inputs', 'export-inputs'])
+    parser.add_argument('--output', help='export-inputs: where to write the pins')
+    parser.add_argument('--proposal', help='inputs: publish pins exported by another job')
     args = parser.parse_args()
     try:
         rules = json.loads((ROOT / 'ci/channels.json').read_text())
-        (report if args.action == 'report' else inputs)(rules)
+        if args.action == 'export-inputs':
+            export_inputs(args.output)
+        elif args.action == 'report':
+            report(rules)
+        else:
+            if args.proposal:
+                apply_input_proposal(args.proposal)
+            elif rules.get('updaterApp'):
+                raise ValueError('The updater App publishes only an exported proposal')
+            inputs(rules)
     except Exception as error:
         print('Repository automation failed during ' + ACTIVE_PHASE + ': ' + failure_detail(error) +
               '; publication did not complete.', file=sys.stderr)

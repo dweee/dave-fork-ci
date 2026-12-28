@@ -166,7 +166,8 @@ class FailureDiagnostics(unittest.TestCase):
             a.phase('create-input-pr')
             raise HTTPError('https://'+secret+'@example.invalid',403,secret,None,None)
         output, error = io.StringIO(), io.StringIO()
-        with patch.object(a, 'inputs', side_effect=publish), patch.object(sys, 'argv', ['automation-forge.py','inputs']), redirect_stdout(output), redirect_stderr(error):
+        with patch.object(a, 'inputs', side_effect=publish), patch.object(a, 'apply_input_proposal'), \
+                patch.object(sys, 'argv', ['automation-forge.py','inputs','--proposal','fixture']), redirect_stdout(output), redirect_stderr(error):
             self.assertEqual(a.main(), 1)
         self.assertIn('create-input-pr: authorization (HTTP 403)', error.getvalue())
         self.assertNotIn(secret, output.getvalue()+error.getvalue())
@@ -512,6 +513,55 @@ class InputUpdatePR(unittest.TestCase):
             a.inputs(dict(self.rules, **rules))
         return output.getvalue()
 
+    def test_a_proposal_publishes_only_pin_changes_for_its_own_base(self):
+        (self.work / 'flake.lock').write_text('{"pin": 1}\n')
+        output = self.work.parent / 'proposal.json'
+        with patch.object(a.channel, 'ROOT', self.work), patch.dict(a.os.environ), redirect_stdout(io.StringIO()):
+            a.os.environ.pop('GITHUB_OUTPUT', None)
+            a.export_inputs(output)
+            good = json.loads(output.read_text())
+            self.assertEqual(good['files'], {'flake.lock': '{"pin": 1}\n'})
+            base = good['base']
+            for bad in ({'base': 'b' * 40, 'files': good['files']},
+                        {'base': base, 'files': {'README': 'x'}},
+                        {'base': base, 'files': {'../flake.lock': '{}'}},
+                        {'base': base, 'files': {'flake.lock': 'not json'}},
+                        {'base': base, 'files': {'flake.nix': '{ evil = 1; }'}},
+                        {'base': base, 'files': good['files'], 'extra': 1}):
+                git(self.work, 'reset', '-q', '--hard', base)
+                output.write_text(json.dumps(bad))
+                with self.subTest(bad), self.assertRaises((ValueError, a.channel.CommandFailure)):
+                    a.apply_input_proposal(output)
+            git(self.work, 'reset', '-q', '--hard', base)
+            output.write_text(json.dumps(good))
+            a.apply_input_proposal(output)
+            self.assertEqual(git(self.work, 'diff', '--name-only'), 'flake.lock')
+
+    def test_app_repushes_unchanged_pins_only_when_their_checks_never_started(self):
+        started = []
+        def app_publish():
+            with patch.object(a, 'pull_request_checks_started', side_effect=lambda *_: started[-1]), \
+                    patch.object(a, 'dispatch_input_checks', return_value=False):
+                self.publish(1, forge='github', updaterApp=True)
+            return self.branch()
+        started.append(True)
+        first = app_publish()
+        self.assertEqual(app_publish(), first)
+        started.append(False)
+        second = app_publish()
+        self.assertNotEqual(second, first)
+        self.assertEqual(git(self.origin, 'rev-parse', first + '^{tree}'), git(self.origin, 'rev-parse', second + '^{tree}'))
+        git(self.origin, 'merge-base', '--is-ancestor', first, second)
+
+    def test_checks_have_started_only_when_the_newest_run_really_ran(self):
+        rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
+        done, waiting = {'id': 1, 'conclusion': 'success'}, {'id': 2, 'conclusion': 'action_required'}
+        for runs, expected in (([], False), ([waiting], False), ([done, waiting], False),
+                               ([done], True), ([{'id': 3, 'conclusion': None}, waiting], True)):
+            with self.subTest(runs), patch.object(a, 'api', return_value={'workflow_runs': runs}), \
+                    patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
+                self.assertEqual(a.pull_request_checks_started(rules, '/repos/o/r', 'a' * 40), expected)
+
     def branch(self):
         return git(self.origin, 'rev-parse', 'refs/heads/' + a.INPUT_BRANCH)
 
@@ -678,10 +728,18 @@ class InputUpdatePR(unittest.TestCase):
 
 
 class InputStatus(unittest.TestCase):
+    def test_a_cancelled_newest_run_is_replaced_on_the_same_branch(self):
+        rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
+        runs = [{'id': 1, 'conclusion': 'success'}, {'id': 2, 'conclusion': 'cancelled'}]
+        with patch.object(a, 'api', side_effect=[{'workflow_runs': runs}, None]) as api:
+            a.dispatch_input_checks(rules, '/repos/o/r', {'head': {'ref': a.INPUT_BRANCH, 'sha': 'a' * 40}})
+        self.assertIn('&branch=automation%2Finput-updates', api.call_args_list[0].args[2])
+        self.assertEqual(api.call_args.args[1], 'POST')
+
     def test_status_is_bound_to_the_current_successful_dispatch(self):
         head = 'a' * 40
         rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
-        run = {'id': 23, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
+        run = {'id': 23, 'run_attempt': 2, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
                'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success'}
         job = {'name': 'test', 'head_sha': head, 'conclusion': 'success'}
         pr = {'state': 'open', 'body': a.INPUT_MARKER, 'base': {'ref': 'main'},
@@ -691,6 +749,7 @@ class InputStatus(unittest.TestCase):
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
             a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)
         self.assertIn('pr-checks.yml/runs?head_sha=' + head, api.call_args_list[0].args[2])
+        self.assertIn('/actions/runs/23/attempts/2/jobs', api.call_args_list[1].args[2])
         self.assertEqual(api.call_args.args[1:3], ('POST', '/repos/o/r/statuses/' + head))
         self.assertEqual(api.call_args.kwargs['token'], 'actions-fixture')
         self.assertEqual(api.call_args.args[3]['target_url'], 'https://github.com/o/r/actions/runs/23')
@@ -698,18 +757,26 @@ class InputStatus(unittest.TestCase):
     def test_wrong_head_failed_job_and_moved_pr_cannot_publish(self):
         head = 'a' * 40
         rules = {'forge': 'github', 'repository': 'o/r', 'branch': 'main'}
-        run = {'id': 23, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
+        run = {'id': 23, 'run_attempt': 2, 'head_sha': head, 'head_branch': a.INPUT_BRANCH,
                'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success'}
         job = {'name': 'test', 'head_sha': head, 'conclusion': 'success'}
+        pr = {'state': 'open', 'body': a.INPUT_MARKER, 'base': {'ref': 'main'},
+              'head': {'ref': a.INPUT_BRANCH, 'sha': head, 'repo': {'full_name': 'o/r'}}}
+        newer = dict(run, id=24)
         for replies in (
-                [{'workflow_runs': [dict(run, head_sha='b' * 40)]}],
-                [{'workflow_runs': [run]}, {'jobs': [dict(job, conclusion='failure')]}],
+                [{'workflow_runs': [dict(run, head_sha='b' * 40)]}, pr, None],
+                [{'workflow_runs': [run]}, {'jobs': [dict(job, conclusion='failure')]}, pr, None],
+                # A newer cancelled, running or failed run hides the older success.
+                [{'workflow_runs': [dict(newer, conclusion='cancelled'), run]}, pr, None],
+                [{'workflow_runs': [dict(newer, status='in_progress', conclusion=None), run]}, pr, None],
+                [{'workflow_runs': [run, dict(newer, conclusion='failure')]}, pr, None],
         ):
             with patch.object(a, 'api', side_effect=replies) as api, \
                     patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
                 with self.assertRaises(ValueError):
                     a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)
-                self.assertTrue(all(call.args[1] == 'GET' for call in api.call_args_list))
+                posts = [call.args[3]['state'] for call in api.call_args_list if call.args[1] == 'POST']
+                self.assertEqual(posts, ['failure'])
         with patch.object(a, 'api', side_effect=[{'workflow_runs': [run]}, {'jobs': [job]},
                                                 {'state': 'closed'}]) as api, \
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):

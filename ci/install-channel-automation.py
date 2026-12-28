@@ -38,6 +38,7 @@ def multiline(dumper, value):
 
 HERE = Path(__file__).resolve().parent
 APP_TOKEN = 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'  # v3.5.0
+UPLOAD_ARTIFACT = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'
 INSTALL = 'DeterminateSystems/determinate-nix-action@92957199488000b908fdad19f63711000965d8f3'
 HOSTED_CLEANUP = 'wimpysworld/nothing-but-nix@c42920bb7515b766b1c69f5db46cb13124270f7e'
@@ -608,18 +609,36 @@ def install(args):
             updater['permissions'] = {'contents': 'write', 'pull-requests': 'write',
                                       'actions': 'write', 'statuses': 'write'}
             updater['steps'][-1]['env']['AUTOMATION_STATUS_TOKEN'] = expr('github.token')
-            if updater_app:
-                # The key is readable only by jobs on the environment's branch. The
-                # App token is made after every step that evaluates new inputs.
-                updater['environment'] = 'updater'
-                updater['permissions'] = {'contents': 'read', 'actions': 'write'}
-                updater['steps'].insert(-1, {'name': 'Mint the updater App token', 'id': 'app', 'uses': APP_TOKEN,
-                    'with': {'client-id': expr('vars.UPDATER_APP_CLIENT_ID'),
-                             'private-key': expr('secrets.UPDATER_APP_PRIVATE_KEY'),
-                             'permission-contents': 'write', 'permission-pull-requests': 'write',
-                             'permission-checks': 'read', 'permission-statuses': 'read'}})
-                updater['steps'][-1]['env']['AUTOMATION_TOKEN'] = expr('steps.app.outputs.token')
         jobs['inputs'] = updater
+        if updater_app:
+            # Evaluating new inputs can run their build code. Do it in a job without
+            # any write access and hand the pins, as data, to a fresh machine that
+            # evaluates nothing. Only that job can read the App key.
+            updater['permissions'] = {'contents': 'read'}
+            updater['outputs'] = {'changed': expr('steps.export.outputs.changed')}
+            updater['steps'][-1:] = [
+                {'name': 'Export the resolved pins as data', 'id': 'export',
+                 'run': python('ci/automation-forge.py export-inputs --output "$RUNNER_TEMP/input-proposal.json"')},
+                {'uses': UPLOAD_ARTIFACT, 'if': expr("steps.export.outputs.changed == 'true'"),
+                 'with': {'name': 'input-proposal', 'path': expr('runner.temp')+'/input-proposal.json',
+                          'if-no-files-found': 'error', 'retention-days': 2}}]
+            publisher = job()
+            publisher.update({'needs': 'inputs', 'if': expr(trusted_ref + " && needs.inputs.outputs.changed == 'true'"),
+                              'timeout-minutes': 15, 'environment': 'updater',
+                              'permissions': {'contents': 'read', 'actions': 'write'}})
+            publisher['steps'] = checkout()+[
+                {'name': 'Download the pins resolved by this run', 'env': {'GH_TOKEN': expr('github.token')},
+                 'run': 'gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name input-proposal --dir "$RUNNER_TEMP/input"'},
+                {'name': 'Mint the updater App token', 'id': 'app', 'uses': APP_TOKEN,
+                 'with': {'client-id': expr('vars.UPDATER_APP_CLIENT_ID'),
+                          'private-key': expr('secrets.UPDATER_APP_PRIVATE_KEY'),
+                          'permission-contents': 'write', 'permission-pull-requests': 'write',
+                          'permission-checks': 'read', 'permission-statuses': 'read'}},
+                {'name': 'Verify the pins and open or update the PR',
+                 'env': {'AUTOMATION_TOKEN': expr('steps.app.outputs.token'),
+                         'AUTOMATION_STATUS_TOKEN': expr('github.token')},
+                 'run': python('ci/automation-forge.py inputs --proposal "$RUNNER_TEMP/input/input-proposal.json"')}]
+            jobs['publish_inputs'] = publisher
     write('scheduled-updates.yml', {'name': 'Input and manual version monitoring',
           'on': {'schedule': [{'cron': updates_cron(args.repository)}], 'workflow_dispatch': {}},
           'permissions': {'contents': 'read'} if github else {'contents': 'write', 'issues': 'write', 'pull-requests': 'write'},
