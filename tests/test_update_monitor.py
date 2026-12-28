@@ -34,6 +34,15 @@ class UnreadableFetchers(unittest.TestCase):
                   'readPins': [('pkgs/d/a.nix', 'o/a', 'v1'), ('pkgs/d/b.nix', 'o/new', 'v1')]}
         self.assertEqual(m.classify(report, items, {}, {})['unclassified'], ['pkgs/d/'])
 
+    def test_raw_file_pins_count_for_their_directory(self):
+        url = 'https://raw.githubusercontent.com/o/r/abc/a.yaml'
+        findings, manual, raw, opaque = {}, [], [], []
+        m.collect('pkgs/d/a.nix', f'url = "{url}";\n hash = "sha256-old=";', findings, manual, raw, opaque)
+        report = {'updates': [], 'errors': [], 'manualReview': manual, 'unreadable': opaque,
+                  'readPins': m.read_pins(findings, raw)}
+        items = [{'kind': 'held', 'file': 'pkgs/d/', 'reason': 'r', 'pins': 0}]
+        self.assertEqual(m.classify(report, items, {}, {})['unclassified'], ['pkgs/d/'])
+
 
 if __name__ == '__main__':
     unittest.main()

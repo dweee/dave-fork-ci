@@ -270,6 +270,12 @@ def unexplained(report, items, handled, file):
     return count > covered
 
 
+def read_pins(findings, raw_pins):
+    """(file, repository or URL, ref or hash) for every pin discovery could read."""
+    return ([(pin['file'], repo, pin['pin']) for repo, pins in findings.items() for pin in pins]
+            + [(pin['file'], pin['url'], pin['hash']) for pin in raw_pins])
+
+
 def directory_pins(report, handled, path):
     """The pins beneath a directory that no handler owns.
 
@@ -429,7 +435,7 @@ def scan():
         except (OSError, subprocess.SubprocessError):
             report['errors'].append({'command': command, 'error': 'check failed'})
     report['manualReview'] = sorted(set(report['manualReview']))
-    report['readPins'] = [(pin['file'], repo, pin['pin']) for repo, pins in findings.items() for pin in pins]
+    report['readPins'] = read_pins(findings, raw_pins)
     # This helper is shared; only repositories that declare their holds enforce ownership.
     if not (ROOT / 'ci/pin-holds.json').exists():
         del report['unreadable'], report['readPins']
