@@ -80,8 +80,8 @@ class LifecycleTests(fixtures.MergeTests):
     def prepare(self, suffix):
         outputs = {}
         with patch.object(ci, 'emit', side_effect=outputs.update):
-            ci.prepare(SimpleNamespace(repository='example/fork', target='main',
-                       work=Path(self.tmp.name) / suffix))
+            self.status = ci.prepare(SimpleNamespace(repository='example/fork', target='main',
+                                     work=Path(self.tmp.name) / suffix))
         return outputs
 
     def test_lifecycle_success_then_noop(self):
@@ -116,6 +116,7 @@ class LifecycleTests(fixtures.MergeTests):
         self.assertEqual(skipped['changed'], 'false')
         self.assertEqual(skipped['unchanged']['run'], '111')
         self.assertEqual(skipped['fingerprint'], first['fingerprint'])
+        self.assertEqual(self.status, 1, 'a still-blocked sync must end the run as failed')
 
     def test_manual_runs_and_changed_heads_retry_normally(self):
         first = self.prepare('first')
