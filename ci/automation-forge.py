@@ -287,14 +287,18 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
         phase('wait-input-check')
         endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
                     + '&event=workflow_dispatch&branch=' + INPUT_BRANCH + '&per_page=20')
+
+        def newest_run():
+            runs = api(rules, 'GET', endpoint)['workflow_runs']
+            return max((run for run in runs if run.get('head_sha') == head
+                        and run.get('head_branch') == INPUT_BRANCH
+                        and run.get('event') == 'workflow_dispatch'), key=lambda run: run['id'], default=None)
+
         deadline, waiting = time.monotonic() + timeout, False
         while True:
-            runs = api(rules, 'GET', endpoint)['workflow_runs']
             # Only the newest run counts. A cancelled one is waited out in case its
             # replacement is not listed yet; it never falls back to an older run.
-            run = max((run for run in runs if run.get('head_sha') == head
-                       and run.get('head_branch') == INPUT_BRANCH
-                       and run.get('event') == 'workflow_dispatch'), key=lambda run: run['id'], default=None)
+            run = newest_run()
             if run and run.get('status') == 'completed' and run.get('conclusion') not in NEVER_RAN:
                 break
             if time.monotonic() >= deadline:
@@ -312,8 +316,9 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
         # A skipped or missing job ran nothing and is never reported as success.
         if len(passed) != 1 or passed[0].get('conclusion') != 'success':
             reject(context, 'The ' + context + ' job did not pass on the input update head', run)
-        latest = api(rules, 'GET', prefix + '/actions/runs/' + str(run['id']))
-        if latest.get('status') != 'completed' or latest.get('run_attempt') != run['run_attempt']:
+        latest = newest_run()
+        if (not latest or latest['id'] != run['id'] or latest.get('status') != 'completed'
+                or latest.get('run_attempt') != run['run_attempt']):
             reject(context, 'The ' + context + ' check was started again while it was being read', run)
         if not post(context, 'success', 'Passed on the exact input update head', run):
             return
@@ -550,9 +555,10 @@ def verify_lock_pins(base):
             url = updater.pin_url(new['locked'])
             if url is not None and updater.url_match(flake, name).group(1) != url:
                 raise ValueError
-            # The follows edges are declared in flake.nix, which this update cannot change.
+            # The follows edges are declared in flake.nix, which this update cannot
+            # change. If an upstream drops such an input, a person updates flake.nix.
             edges = new.get('inputs', {})
-            if any(isinstance(edge, list) and key in edges and edges[key] != edge
+            if any(isinstance(edge, list) and edges.get(key) != edge
                    for key, edge in old.get('inputs', {}).items()):
                 raise ValueError
         for key, node in after['nodes'].items():
@@ -653,8 +659,8 @@ def main():
         else:
             if args.proposal:
                 apply_input_proposal(args.proposal)
-            elif rules.get('updaterApp'):
-                raise ValueError('The updater App publishes only an exported proposal')
+            elif rules['forge'] == 'github':
+                raise ValueError('GitHub updates publish only an exported proposal')
             inputs(rules)
     except Exception as error:
         print('Repository automation failed during ' + ACTIVE_PHASE + ': ' + failure_detail(error) +

@@ -24,7 +24,12 @@ class CommonCaches(unittest.TestCase):
             with self.subTest(forge=forge), tempfile.TemporaryDirectory() as directory:
                 workflows = ChannelWorkflowRefs().generated(forge, directory, ('x86_64-linux', 'aarch64-darwin', 'x86_64-darwin'))
                 for workflow in workflows.values():
-                    for job in workflow['jobs'].values():
+                    for name, job in workflow['jobs'].items():
+                        if name == 'publish_inputs':
+                            # It holds a write token, so it must never install or run Nix.
+                            self.assertNotIn('nix-action', json.dumps(job))
+                            self.assertNotIn('update-inputs.py', json.dumps(job))
+                            continue
                         configs = [job.get('env', {}).get('NIX_CONFIG', '')]
                         configs += [str(step.get('with', {}).get(field, '')) for step in job.get('steps', [])
                                     for field in ('extra-conf', 'nix_conf')]

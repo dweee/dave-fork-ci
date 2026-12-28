@@ -550,6 +550,7 @@ class InputUpdatePR(unittest.TestCase):
                         {'base': base, 'files': dict(good['files'], **{'flake.lock': lock('b', locked={'owner': 'evil'})})},
                         {'base': base, 'files': dict(good['files'], **{'flake.lock': lock('b', locked={'narHash': 'x'})})},
                         {'base': base, 'files': dict(good['files'], **{'flake.lock': lock('b', node={'inputs': {'nixpkgs': 'tool'}})})},
+                        {'base': base, 'files': dict(good['files'], **{'flake.lock': lock('b', node={'inputs': {}})})},
                         {'base': base, 'files': {'flake.nix': '{ evil = 1; }'}},
                         {'base': base, 'files': good['files'], 'extra': 1}):
                 git(self.work, 'reset', '-q', '--hard', base)
@@ -773,7 +774,7 @@ class InputStatus(unittest.TestCase):
         job = {'name': 'test', 'head_sha': head, 'conclusion': 'success'}
         pr = {'state': 'open', 'body': a.INPUT_MARKER, 'base': {'ref': 'main'},
               'head': {'ref': a.INPUT_BRANCH, 'sha': head, 'repo': {'full_name': 'o/r'}}}
-        replies = [{'workflow_runs': [run]}, {'jobs': [job]}, run, pr, None]
+        replies = [{'workflow_runs': [run]}, {'jobs': [job]}, {'workflow_runs': [run]}, pr, None]
         with patch.object(a, 'api', side_effect=replies) as api, \
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
             a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)
@@ -794,7 +795,7 @@ class InputStatus(unittest.TestCase):
         job = {'name': 'test', 'head_sha': head, 'conclusion': 'success'}
         done = dict(run, id=24)
         with patch.object(a, 'api', side_effect=[{'workflow_runs': [busy, run]}, pr, None, {'workflow_runs': [done, run]},
-                                                 {'jobs': [job]}, done, pr, None]) as api, patch.object(a.time, 'sleep'), \
+                                                 {'jobs': [job]}, {'workflow_runs': [done, run]}, pr, None]) as api, patch.object(a.time, 'sleep'), \
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
             a.publish_input_status(rules, '/repos/o/r', 1, head)
         self.assertEqual([c.args[3]['state'] for c in api.call_args_list if c.args[1] == 'POST'], ['pending', 'success'])
@@ -812,8 +813,10 @@ class InputStatus(unittest.TestCase):
                 [{'workflow_runs': [dict(run, head_sha='b' * 40)]}, pr, None],
                 [{'workflow_runs': [run]}, {'jobs': [dict(job, conclusion='failure')]}, pr, None],
                 # A rerun started while the passed attempt was being read.
-                [{'workflow_runs': [run]}, {'jobs': [job]}, dict(run, run_attempt=3), pr, None],
-                [{'workflow_runs': [run]}, {'jobs': [job]}, dict(run, status='queued'), pr, None],
+                [{'workflow_runs': [run]}, {'jobs': [job]}, {'workflow_runs': [dict(run, run_attempt=3)]}, pr, None],
+                [{'workflow_runs': [run]}, {'jobs': [job]}, {'workflow_runs': [dict(run, status='queued')]}, pr, None],
+                # A separate newer dispatch in the same moment.
+                [{'workflow_runs': [run]}, {'jobs': [job]}, {'workflow_runs': [dict(newer, status='queued'), run]}, pr, None],
                 # A newer cancelled, running or failed run hides the older success.
                 [{'workflow_runs': [dict(newer, conclusion='cancelled'), run]}, pr, None],
                 [{'workflow_runs': [dict(newer, status='in_progress', conclusion=None), run]}, pr, None],
@@ -825,7 +828,7 @@ class InputStatus(unittest.TestCase):
                     a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)
                 posts = [call.args[3]['state'] for call in api.call_args_list if call.args[1] == 'POST']
                 self.assertEqual(posts, ['failure'])
-        with patch.object(a, 'api', side_effect=[{'workflow_runs': [run]}, {'jobs': [job]}, run,
+        with patch.object(a, 'api', side_effect=[{'workflow_runs': [run]}, {'jobs': [job]}, {'workflow_runs': [run]},
                                                 {'state': 'closed'}]) as api, \
                 patch.dict(a.os.environ, {'AUTOMATION_STATUS_TOKEN': 'actions-fixture'}):
             a.publish_input_status(rules, '/repos/o/r', 1, head, timeout=0)

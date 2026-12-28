@@ -605,15 +605,11 @@ def install(args):
              'run': python('ci/update-inputs.py')},
             {'name': 'Open a review PR for changed pins', 'env': {'AUTOMATION_TOKEN': expr('secrets.UPDATE_TOKEN || github.token')},
              'run': python('ci/automation-forge.py inputs')}]
-        if github:
-            updater['permissions'] = {'contents': 'write', 'pull-requests': 'write',
-                                      'actions': 'write', 'statuses': 'write'}
-            updater['steps'][-1]['env']['AUTOMATION_STATUS_TOKEN'] = expr('github.token')
         jobs['inputs'] = updater
-        if updater_app:
+        if github:
             # Evaluating new inputs can run their build code. Do it in a job without
             # any write access and hand the pins, as data, to a fresh machine that
-            # evaluates nothing. Only that job can read the App key.
+            # evaluates nothing. Only that job can write, or read the App key.
             updater['permissions'] = {'contents': 'read'}
             updater['outputs'] = {'changed': expr('steps.export.outputs.changed')}
             updater['steps'][-1:] = [
@@ -624,20 +620,27 @@ def install(args):
                           'if-no-files-found': 'error', 'retention-days': 2}}]
             publisher = job()
             publisher.update({'needs': 'inputs', 'if': expr(trusted_ref + " && needs.inputs.outputs.changed == 'true'"),
-                              'timeout-minutes': 15, 'environment': 'updater',
-                              'permissions': {'contents': 'read', 'actions': 'write'}})
+                              'timeout-minutes': 45,
+                              'permissions': {'contents': 'write', 'pull-requests': 'write',
+                                              'actions': 'write', 'statuses': 'write'}})
+            token = expr('secrets.UPDATE_TOKEN || github.token')
+            mint = []
+            if updater_app:
+                publisher['environment'] = 'updater'
+                publisher['permissions'] = {'contents': 'read', 'actions': 'write'}
+                token = expr('steps.app.outputs.token')
+                mint = [{'name': 'Mint the updater App token', 'id': 'app', 'uses': APP_TOKEN,
+                    'with': {'client-id': expr('vars.UPDATER_APP_CLIENT_ID'),
+                             'private-key': expr('secrets.UPDATER_APP_PRIVATE_KEY'),
+                             'permission-contents': 'write', 'permission-pull-requests': 'write',
+                             'permission-checks': 'read', 'permission-statuses': 'read'}}]
             publisher['steps'] = checkout()+[
                 {'name': 'Download the pins resolved by this run', 'env': {'GH_TOKEN': expr('github.token')},
                  'run': 'gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name input-proposal --dir "$RUNNER_TEMP/input"'},
                 {'name': 'Verify that only pins changed',
-                 'run': python('ci/automation-forge.py verify-inputs --proposal "$RUNNER_TEMP/input/input-proposal.json"')},
-                {'name': 'Mint the updater App token', 'id': 'app', 'uses': APP_TOKEN,
-                 'with': {'client-id': expr('vars.UPDATER_APP_CLIENT_ID'),
-                          'private-key': expr('secrets.UPDATER_APP_PRIVATE_KEY'),
-                          'permission-contents': 'write', 'permission-pull-requests': 'write',
-                          'permission-checks': 'read', 'permission-statuses': 'read'}},
+                 'run': python('ci/automation-forge.py verify-inputs --proposal "$RUNNER_TEMP/input/input-proposal.json"')}]+mint+[
                 {'name': 'Open or update the PR',
-                 'env': {'AUTOMATION_TOKEN': expr('steps.app.outputs.token'),
+                 'env': {'AUTOMATION_TOKEN': token,
                          'AUTOMATION_STATUS_TOKEN': expr('github.token')},
                  'run': python('ci/automation-forge.py inputs --proposal "$RUNNER_TEMP/input/input-proposal.json"')}]
             jobs['publish_inputs'] = publisher
