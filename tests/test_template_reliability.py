@@ -42,7 +42,7 @@ class HostedRunnerRetries(unittest.TestCase):
         self.assertIn('Rust checks', self.workflow['on']['workflow_run']['workflows'])
         self.assertIn("github.event.workflow_run.conclusion == 'cancelled'", self.job['if'])
         self.assertIn("github.event.workflow_run.conclusion == 'failure'", self.job['if'])
-        self.assertIn('github.event.workflow_run.run_attempt == 1', self.job['if'])
+        self.assertIn('github.event.workflow_run.run_attempt < 3', self.job['if'])
         self.assertIn('github.event.workflow_run.repository.full_name == github.repository', self.job['if'])
 
     def script(self, runs, annotated, annotation_error=False, live=None, event=None):
@@ -84,9 +84,10 @@ gh() {
         env = dict(os.environ, REPOSITORY='org/repo', RUNS=json.dumps(records), ANNOTATED=json.dumps(annotated),
                    ANNOTATION_ERROR=str(int(annotation_error)), LIVE=live or '')
         if event is None:
-            env.update(RUN_ID='', RUN_CONCLUSION='')
+            env.update(RUN_ID='', RUN_CONCLUSION='', RUN_ATTEMPT='')
         else:
-            env.update(RUN_ID=str(event), RUN_CONCLUSION=records[str(event)]['run']['conclusion'])
+            run = records[str(event)]['run']
+            env.update(RUN_ID=str(event), RUN_CONCLUSION=run['conclusion'], RUN_ATTEMPT=str(run['run_attempt']))
         result = subprocess.run(['bash', '-c', fixture + self.job['steps'][0]['run']],
                                 env=env, capture_output=True, text=True)
         self.returncode, self.output = result.returncode, result.stdout + result.stderr
@@ -126,6 +127,11 @@ gh() {
                     # Only the unacquired job is named; --failed would replay the other one.
                     self.assertEqual(self.retries([other, ('cancelled', []), ('cancelled', [])], [2, 3], conclusion=conclusion),
                                      ['request run rerun --job 2 --repo org/repo'])
+
+    def test_a_second_attempt_is_judged_by_its_own_jobs(self):
+        jobs = [dict(id=1, conclusion='success', steps=[{}]), dict(id=2, conclusion='cancelled', steps=[])]
+        self.assertEqual(self.script({17: ({'run_attempt': 2}, jobs)}, [2], event=17),
+                         ['request run rerun --job 2 --repo org/repo'])
 
     def test_annotation_api_error_fails_the_retry_workflow(self):
         self.assertEqual(self.retries([('cancelled', [])], [], annotation_error=True), [])
