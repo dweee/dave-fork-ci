@@ -169,8 +169,7 @@ def retry_cron(repository):
 UNACQUIRED_RETRY = '''set -euo pipefail
 max_attempts=3
 
-# Rerun the jobs of one run that never got a runner. A job that started any step
-# is not rerun by its own failure, so no completed publication is replayed.
+# Only select jobs that never got a runner. GitHub can also rerun their dependents.
 retry_run() {
   local run_id=$1 conclusion=$2 attempt=$3 run jobs unacquired messages count other live id
   run="repos/$REPOSITORY/actions/runs/$run_id"
@@ -200,7 +199,7 @@ retry_run() {
     # A cancelled run has no failed jobs to select, but nothing in it ran either.
     gh run rerun "$run_id" --repo "$REPOSITORY"
   else
-    # GitHub accepts one job per retry. The scheduled sweep takes the next one.
+    # GitHub accepts one job per retry. A later attempt can pick up another.
     gh run rerun --job "$(jq -r '.[0]' <<< "$unacquired")" --repo "$REPOSITORY"
   fi
 }
@@ -211,13 +210,15 @@ if [ -n "${RUN_ID:-}" ]; then
 fi
 # GitHub sends no workflow_run event for runs that a workflow dispatched with
 # GITHUB_TOKEN, such as the checks of an input update. Sweep for those.
-# Only the newest run of a workflow, branch and event still matters.
+# Only sweep reviewed workflows. A job retry can replay a downstream publisher.
+# Compare the full API path, never a display name or suffix.
+[ "$SWEEP_WORKFLOWS" != '[]' ] || exit 0
 since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
 settled=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
 runs=$(gh api --paginate "repos/$REPOSITORY/actions/runs?per_page=100&created=%3E%3D$since" --jq '.workflow_runs[]' | jq -s .)
-candidates=$(jq -r --arg settled "$settled" --argjson max "$max_attempts" '
-  map(select((.path // "") | endswith("/retry-unacquired-runners.yml") | not))
-  | group_by([.workflow_id, .head_branch, .event]) | map(max_by(.id)) | .[]
+candidates=$(jq -r --arg settled "$settled" --argjson max "$max_attempts" --argjson allowed "$SWEEP_WORKFLOWS" '
+  group_by([.workflow_id, .head_branch, .event]) | map(max_by(.id)) | .[]
+  | select(.path as $path | any($allowed[]; . == $path))
   | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled"))
   | select(.run_attempt < $max and .updated_at < $settled)
   | "\\(.id) \\(.conclusion) \\(.run_attempt)"' <<< "$runs")
@@ -232,15 +233,14 @@ exit "$broken"
 '''
 
 
-def install_unacquired_retry(root, workflow_dir, write, repository=''):
+def install_unacquired_retry(root, workflow_dir, write, repository='', *, sweep_paths=()):
     """Rerun GitHub jobs that never got a hosted runner, up to three attempts per run.
 
     GitHub-hosted macOS jobs sometimes fail with "The job was not acquired by
     Runner of type hosted even after multiple attempts" before any step starts.
     GitHub gives up on a job after about 15 minutes, which spaces the attempts. A
-    sweep every two hours covers runs that a workflow dispatched: they send no event. No
-    repository code is checked out or executed. A job with any started step is
-    left alone, but it does not stop the retry of its unacquired siblings.
+    sweep every two hours covers dispatched runs of the explicitly allowed
+    workflows. The workflow_run trigger still uses the repository's workflow names.
     """
     names = []
     for path in sorted(workflow_dir.glob('*.y*ml')):
@@ -265,6 +265,7 @@ def install_unacquired_retry(root, workflow_dir, write, repository=''):
             'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
             'steps': [{'name': 'Rerun only runner-acquisition failures',
                        'env': {'GH_TOKEN': expr('github.token'), 'REPOSITORY': expr('github.repository'),
+                               'SWEEP_WORKFLOWS': json.dumps(sweep_paths),
                                'RUN_ID': expr('github.event.workflow_run.id'),
                                'RUN_CONCLUSION': expr('github.event.workflow_run.conclusion'),
                                'RUN_ATTEMPT': expr('github.event.workflow_run.run_attempt')},
@@ -471,6 +472,11 @@ def install(args):
     def cleanup_reader():
         cmd = python('ci/configure-niks3.py --cleanup', readonly=True)
         return cmd if github else f'if [ -f flake.nix ] && [ -f ci/configure-niks3.py ]; then {cmd}; fi'
+    # Only these single-job, read-only checks are safe to replay. Keep the
+    # allowlist independent of testWorkflow, inputCheckWorkflows and file discovery.
+    sweep_paths = []
+    if args.repository == 'dweee/dave-fork-ci':
+        sweep_paths.append('.github/workflows/checks.yml')
     source_only = not (root / 'flake.nix').exists()
     if not config.get('targets'):
         previous = workflow_dir / 'release-channels.yml'
@@ -483,6 +489,7 @@ def install(args):
                 'run': python('ci/test-release-channel.py')+'\n'+python('ci/test-push-niks3.py')+'\n'+python('ci/test-update-automation.py')+'\n'+python('ci/release-channel.py policy')}]
             write('automation-checks.yml', {'name': 'Automation checks', 'on': {'push': {'branches':[args.branch]},
                 'pull_request':{}, 'workflow_dispatch':{}}, 'permissions':{'contents':'read'}, 'jobs':{'test':checks}})
+            sweep_paths.append('.github/workflows/automation-checks.yml')
     if config.get('targets'):
         test = job(None if github else 'nix-light')
         test['timeout-minutes'] = 30
@@ -647,6 +654,7 @@ def install(args):
         write('pr-checks.yml', {'name': 'PR automation checks',
             'on': {'pull_request': {}, **({'workflow_dispatch': {}} if github else {})},
             'permissions': {'contents': 'read'}, 'jobs': {'test': pr_test}})
+        sweep_paths.append('.github/workflows/pr-checks.yml')
     monitor = job(None if github else 'nix-light')
     monitor['if'] = expr(trusted_ref)
     monitor['timeout-minutes'] = 120
@@ -715,7 +723,7 @@ def install(args):
           'permissions': {'contents': 'read'} if github else {'contents': 'write', 'issues': 'write', 'pull-requests': 'write'},
           'concurrency': {'group': 'scheduled-input-updates', 'cancel-in-progress': False}, 'jobs': jobs})
     if github:
-        install_unacquired_retry(root, workflow_dir, write, args.repository)
+        install_unacquired_retry(root, workflow_dir, write, args.repository, sweep_paths=sweep_paths)
     if not github and not source_only:
         print('Next: grant the restricted updater account write access to ' + args.repository +
               ' (idempotent, needs an admin token): ci/ensure-updater-access.py --repository ' + args.repository)
@@ -817,8 +825,11 @@ Required repository configuration:
   and publishes its success with the GitHub Actions token and Statuses write.
   `testWorkflow` names another workflow with that `test` job (default `pr-checks.yml`).
 - GitHub jobs that never got a hosted runner are retried by
-  `retry-unacquired-runners.yml`, up to three attempts per run. A sweep every two
-  hours covers runs dispatched by a workflow. Other failures are never retried.
+  `retry-unacquired-runners.yml`, up to three attempts per run. Scheduled and
+  manual sweeps only consider the generated read-only `pr-checks.yml` or
+  `automation-checks.yml` and the controller's own `checks.yml`. GitHub also
+  reruns dependent jobs, so review the entire workflow before adding a path.
+  The separate `workflow_run` trigger still handles immediate retries.
 - Release and retention jobs first read the cache's metadata with their own
   credential and stop when it is refused, instead of building without a cache.
 - Optional `UPDATE_TOKEN` is a repository-scoped app/PAT. With GITHUB_TOKEN,
