@@ -101,7 +101,9 @@ class Niks3StaticReader(unittest.TestCase):
         os.environ.update(self.exported())
         self.configure()  # Reconfiguration must not include the config file recursively.
         self.worker.stop()  # Real Nix client; the refresh-worker mock patches subprocess.Popen.
-        env = {**os.environ, **self.exported()}
+        # The machine's own nix.conf may add caches; judge only what the reader configured.
+        (self.root / 'nix-conf').mkdir()
+        env = {**os.environ, **self.exported(), 'NIX_CONF_DIR': str(self.root / 'nix-conf')}
         caches = __import__('json').loads((ROOT/'ci/caches.json').read_text())
         result = subprocess.run([NIX_COMMAND, 'config', 'show', 'substituters'], env=env, capture_output=True, text=True, check=True)
         self.assertEqual({url.rstrip('/') for url in result.stdout.split()},
