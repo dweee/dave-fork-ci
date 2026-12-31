@@ -29,7 +29,8 @@ class HostedRunnerRetries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'rust-checks.yml').write_text('name: Rust checks\n')
-            installer.install_unacquired_retry(root, root, workflows.__setitem__)
+            installer.install_unacquired_retry(root, root, workflows.__setitem__,
+                                              sweep_paths=['.github/workflows/pr-checks.yml'])
         self.workflow = workflows['retry-unacquired-runners.yml']
         self.job = self.workflow['jobs']['retry']
 
@@ -78,10 +79,12 @@ gh() {
 '''
         records = {}
         for number, (fields, jobs) in runs.items():
-            run = dict({'id': number, 'workflow_id': number, 'head_branch': 'b', 'event': 'schedule', 'status': 'completed',
+            run = dict({'id': number, 'workflow_id': number, 'path': '.github/workflows/pr-checks.yml',
+                        'head_branch': 'b', 'event': 'schedule', 'status': 'completed',
                         'conclusion': 'failure', 'run_attempt': 1, 'updated_at': '2020-01-01T00:00:00Z'}, **fields)
             records[str(number)] = {'run': run, 'jobs': jobs}
         env = dict(os.environ, REPOSITORY='org/repo', RUNS=json.dumps(records), ANNOTATED=json.dumps(annotated),
+                   SWEEP_WORKFLOWS=self.job['steps'][0]['env']['SWEEP_WORKFLOWS'],
                    ANNOTATION_ERROR=str(int(annotation_error)), LIVE=live or '')
         if event is None:
             env.update(RUN_ID='', RUN_CONCLUSION='', RUN_ATTEMPT='')
@@ -162,6 +165,58 @@ gh() {
                          ['request run rerun --job 11 --repo org/repo', 'request run rerun --job 12 --repo org/repo'])
         self.assertEqual(self.returncode, 0, self.output)
         self.assertEqual(self.script({}, []), [])
+        self.assertEqual(self.returncode, 0, self.output)
+
+    def test_sweep_requires_an_exact_reviewed_path_before_reading_jobs(self):
+        # Empty jobs would fail the stub if a rejected workflow reached retry_run.
+        rejected = [None, '', '.github/workflows/release-channels.yml', '.github/workflows/scheduled-updates.yml',
+                    '.github/workflows/rust-checks.yml', 'other/pr-checks.yml', '.github/workflows/pr-checks.yml.bak',
+                    '.github/workflows/PR-checks.yml', '.github/workflows/pr-checks.yml@main']
+        runs = {i: ({'path': path, 'name': 'PR automation checks'}, []) for i, path in enumerate(rejected, 1)}
+        runs[20] = ({'event': 'workflow_dispatch'}, [dict(id=21, conclusion='cancelled', steps=[])])
+        self.assertEqual(self.script(runs, [21]), ['request run rerun --job 21 --repo org/repo'])
+        self.assertEqual(self.returncode, 0, self.output)
+        self.job['steps'][0]['env']['SWEEP_WORKFLOWS'] = '[]'
+        self.assertEqual(self.script(runs, [21]), [])
+        self.assertEqual(self.returncode, 0, self.output)
+
+    def test_installer_only_allows_checks_it_generates_for_consumers(self):
+        import yaml
+        for policy, expected in [
+            ({'targets': {'x86_64-linux': []}}, ['.github/workflows/pr-checks.yml']),
+            ({'excludedSystems': ['x86_64-linux']}, ['.github/workflows/automation-checks.yml']),
+            ({}, []),
+        ]:
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                folder = root / '.github/workflows'
+                folder.mkdir(parents=True)
+                (folder / 'checks.yml').write_text('name: Controller checks\n')
+                (root / 'flake.nix').touch()
+                config = root / 'policy.json'
+                config.write_text(json.dumps(dict(policy, testWorkflow='checks.yml', inputCheckWorkflows=['checks.yml'])))
+                installer.install(SimpleNamespace(directory=root, forge='github', repository='fixture/tool',
+                                                  branch='main', policy=config))
+                retry = yaml.safe_load((folder / 'retry-unacquired-runners.yml').read_text())
+                env = retry['jobs']['retry']['steps'][0]['env']
+                self.assertEqual(json.loads(env['SWEEP_WORKFLOWS']), expected)
+                for path in expected:
+                    check = yaml.safe_load((root / path).read_text())
+                    self.assertEqual(check['permissions'], {'contents': 'read'})
+                    self.assertEqual(list(check['jobs']), ['test'])
+                    self.assertNotIn('permissions', check['jobs']['test'])
+
+    def test_controller_sweep_allows_only_its_own_checks(self):
+        import yaml
+        workflow = yaml.safe_load((ROOT / '.github/workflows/retry-unacquired-runners.yml').read_text())
+        self.job = workflow['jobs']['retry']
+        self.assertEqual(self.job['steps'][0]['run'], installer.UNACQUIRED_RETRY)
+        self.assertEqual(json.loads(self.job['steps'][0]['env']['SWEEP_WORKFLOWS']), ['.github/workflows/checks.yml'])
+        jobs = [dict(id=11, conclusion='cancelled', steps=[])]
+        runs = {1: ({'path': '.github/workflows/checks.yml'}, jobs),
+                2: ({'path': '.github/workflows/upstream-sync.yml'}, []),
+                3: ({'path': '.github/workflows/pr-checks.yml'}, [])}
+        self.assertEqual(self.script(runs, [11]), ['request run rerun --job 11 --repo org/repo'])
         self.assertEqual(self.returncode, 0, self.output)
 
     def test_sweep_reports_a_run_it_cannot_read_and_checks_the_rest(self):
