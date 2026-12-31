@@ -1,8 +1,8 @@
 {
   "caches.json": "5a4b74c7bf7d9815d9cde39492e570a29f4f27533b3a74a7490ac63de4b577d0",
   "cache-config.py": "7fe4b74ce7997f050689f32627a250e2ca6ea8154ae2709a286c92e02f2626ab",
-  "release-channel.py": "72c4fef22bf8f18141ecfaaf43f50ad0f5dc9246a447459fe611c346079c7fc7",
-  "test-release-channel.py": "4243e1ae00ad9e1fda321f66f55c3be598cc37b85cf63297a22038d2b8476bb9",
+  "release-channel.py": "a0d53591a19762ae71c71aed54ef6f0de195968ec8f1fed44b7ba6026d7f4521",
+  "test-release-channel.py": "707dc500c27c188c40d620c419bee4060fb8d9632de0543b0bf623ed0ca18896",
   "update-inputs.py": "ce66ee5c77a8b731cee10390c4123b9e467cb376e2443343fdf724baaecfb66f",
   "update-monitor.py": "4450e83724fd270275b8fc690b59ce8f0d4818001ff939a652f9856ef0c9e16c",
   "test-update-automation.py": "5b8d6112a3bdcdcb1c10c0dc797519c4aaaba6507553c1daa4bbd20fd32081c2",

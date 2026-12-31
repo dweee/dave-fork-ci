@@ -1138,8 +1138,12 @@ def pin_advertised(channel):
     rules = policy()
     phase('read-release-ledgers')
     records, roles = release_ledger(rules)
+    # Every system that an advertised release recorded, also one that only the
+    # cache policy lists or that the current policy no longer has.
+    recorded = {system for record in records.values() for variant in record_variants(record)
+                for system in (variant.get('retention') or {})}
     pins = {}
-    for system in rules['targets']:
+    for system in sorted({*rules['targets'], *rules.get('cacheOnlySystems', []), *recorded}):
         pins.update(retention_pins(rules, system, records, roles))
     if not pins:
         print('No advertised release records a retention manifest')

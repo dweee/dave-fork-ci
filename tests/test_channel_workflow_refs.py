@@ -70,6 +70,8 @@ class ChannelWorkflowRefs(unittest.TestCase):
             promote, pin = jobs['promote'], jobs['pin_advertised']
             self.assertEqual(pin['needs'], ['promote'])
             self.assertEqual(pin['if'], promote['if'])
+            self.assertIn('needs.test.outputs.revision', str(promote['steps'][0]))
+            self.assertNotIn('needs.test.outputs.revision', str(pin))
             self.assertNotIn('CHANNEL_TOKEN', str(pin))
             self.assertNotIn('NIKS3_WRITE_TOKEN', str(promote))
             if forge == 'github':

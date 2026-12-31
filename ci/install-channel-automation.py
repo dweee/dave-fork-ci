@@ -603,7 +603,8 @@ def install(args):
         jobs['promote'] = promoter
         # A separate job, so that the job which can move branches and tags never
         # holds cache write access, and the one which can write the cache only
-        # reads the repository.
+        # reads the repository. It runs the workflow's own helpers: a dispatched
+        # `revision` can predate this command, and the tags decide what is pinned.
         pinner = job()
         pinner['timeout-minutes'] = 30
         pinner.update(needs=['promote'], **{'if': expr("github.event_name != 'pull_request' && " + trusted_ref)})
