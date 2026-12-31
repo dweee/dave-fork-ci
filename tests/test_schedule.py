@@ -25,9 +25,9 @@ class Schedule(unittest.TestCase):
     def test_known_offsets_are_pinned(self):
         # A change here moves a repository's schedule; review it deliberately.
         self.assertEqual(installer.release_cron('d/sable'), '1 14 * * *')
-        self.assertEqual(installer.updates_cron('d/sable'), '15 1,7,13,19 * * *')
+        self.assertEqual(installer.updates_cron('d/sable'), '15 18 * * *')
         self.assertEqual(installer.release_cron('d/fleet-sentry'), '59 23 * * *')
-        self.assertEqual(installer.updates_cron('d/fleet-sentry'), '53 3,9,15,21 * * *')
+        self.assertEqual(installer.updates_cron('d/fleet-sentry'), '53 5 * * *')
 
     def test_offsets_do_not_depend_on_the_hash_seed(self):
         code = ('import importlib.util,sys;'
@@ -46,14 +46,11 @@ class Schedule(unittest.TestCase):
             self.assertIn(int(hour), range(24))
             self.assertIn(int(minute), range(60))
 
-    def test_updates_keep_a_six_hour_cadence(self):
+    def test_updates_run_once_a_day(self):
         for repository in REPOSITORIES + ['fixture/' + str(number) for number in range(500)]:
-            minute, hours, *rest = installer.updates_cron(repository).split()
+            minute, hour, *rest = installer.updates_cron(repository).split()
             self.assertEqual(rest, ['*', '*', '*'])
-            hours = [int(hour) for hour in hours.split(',')]
-            self.assertEqual(len(hours), 4)
-            self.assertEqual([b - a for a, b in zip(hours, hours[1:])], [6, 6, 6])
-            self.assertIn(hours[0], range(6))
+            self.assertIn(int(hour), range(24))
             self.assertIn(int(minute), range(60))
 
     def test_repositories_are_spread_out(self):
@@ -83,7 +80,7 @@ class Schedule(unittest.TestCase):
                 folder = root / ('.github/workflows' if forge == 'github' else '.forgejo/workflows')
                 load = lambda name: json.loads((folder / name).read_text().split('\n', 1)[1])
                 self.assertEqual(load('release-channels.yml')['on']['schedule'], [{'cron': '1 14 * * *'}])
-                self.assertEqual(load('scheduled-updates.yml')['on']['schedule'], [{'cron': '15 1,7,13,19 * * *'}])
+                self.assertEqual(load('scheduled-updates.yml')['on']['schedule'], [{'cron': '15 18 * * *'}])
                 self.assertIn('SHA-256', (root / 'ci/CHANNELS.md').read_text())
 
 
