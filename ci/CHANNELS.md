@@ -41,7 +41,8 @@ selection and not a cached release. A pin failure fails the build, so the
 channel does not advance. The one exception is an advertised release that Niks3
 has already collected: the build warns and continues, because only a new release
 can replace it, while the daily audit keeps failing. Releases tagged before
-manifests existed are kept only by the push-age window.
+manifests existed are kept only by the push-age window. A separate job moves the
+same pins right after each promotion, from the tags just published.
 
 The daily full run also verifies the advertised tested/stable revisions
 against their original build proofs, without

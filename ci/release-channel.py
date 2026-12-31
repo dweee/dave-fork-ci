@@ -1118,6 +1118,43 @@ def retention_pins(rules, system, records, roles):
     return pins
 
 
+def upsert_pins(pins, env, directory):
+    """Create or move pins; returns the names whose closure Niks3 no longer has."""
+    selection = Path(directory) / 'pins.json'
+    selection.write_text(json.dumps(pins, sort_keys=True))
+    missing = json.loads(run(sys.executable, str(ROOT / 'ci/push-niks3.py'), '--pins', str(selection),
+                             '--allow-missing', env=env) or '[]')
+    if not isinstance(missing, list) or not set(missing) <= set(pins):
+        raise ValueError('Invalid pin report')
+    return missing
+
+
+def pin_advertised(channel):
+    """Pin what the channels advertise right after a promotion.
+
+    The names and manifests come from the immutable tags, not from the run that
+    promoted, so a promotion that did not move the channel pins nothing new.
+    """
+    rules = policy()
+    phase('read-release-ledgers')
+    records, roles = release_ledger(rules)
+    pins = {}
+    for system in rules['targets']:
+        pins.update(retention_pins(rules, system, records, roles))
+    if not pins:
+        print('No advertised release records a retention manifest')
+        return
+    phase('pin-advertised-releases')
+    with tempfile.TemporaryDirectory(prefix='channel-pins-', dir=runner_temp()) as directory:
+        missing = upsert_pins(pins, dict(os.environ), directory)
+    for name in missing:
+        print('::warning::The advertised release behind pin ' + name + ' is no longer in Niks3', flush=True)
+    # The other channel may be older than its retention; the one just promoted may not.
+    if any(name.endswith('.' + channel) for name in missing):
+        raise CacheMissing('cache-missing-output: the promoted ' + channel + ' release is not in the cache')
+    print('Pinned ' + str(len(pins) - len(missing)) + ' of ' + str(len(pins)) + ' advertised release closures')
+
+
 def pin_release(rules, system, roots, env, publish_env, directory):
     """Re-pin the advertised releases, then pin this candidate. Returns its manifest.
 
@@ -1130,13 +1167,7 @@ def pin_release(rules, system, roots, env, publish_env, directory):
     pins = retention_pins(rules, system, records, roles)
     if pins:
         phase('pin-recovery-releases')
-        selection = Path(directory) / 'pins.json'
-        selection.write_text(json.dumps(pins, sort_keys=True))
-        missing = json.loads(run(sys.executable, str(ROOT / 'ci/push-niks3.py'), '--pins', str(selection),
-                                 '--allow-missing', env=publish_env) or '[]')
-        if not isinstance(missing, list) or not set(missing) <= set(pins):
-            raise ValueError('Invalid pin report')
-        for name in missing:
+        for name in upsert_pins(pins, publish_env, directory):
             print('::warning::The advertised release behind pin ' + name + ' is no longer in Niks3; '
                   'continuing so that this build can replace it', flush=True)
     phase('pin-release-candidate')
@@ -1845,7 +1876,7 @@ def promote(channel, revision, proofs, retention=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['build', 'promote', 'policy', 'retain', 'daemon'])
+    parser.add_argument('action', choices=['build', 'promote', 'pin-advertised', 'policy', 'retain', 'daemon'])
     parser.add_argument('--system')
     parser.add_argument('--channel', choices=['tested', 'stable'], default='tested')
     parser.add_argument('--revision')
@@ -1860,6 +1891,8 @@ def main():
             build(args.system)
         elif args.action == 'promote':
             promote(args.channel, args.revision, json.loads(args.proofs), json.loads(args.retention))
+        elif args.action == 'pin-advertised':
+            pin_advertised(args.channel)
         elif args.action == 'retain':
             ensure_daemon()
             retain(args.system)
