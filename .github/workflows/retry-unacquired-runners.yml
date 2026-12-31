@@ -20,7 +20,7 @@ permissions:
 jobs:
   retry:
     if: ${{ github.event_name != 'workflow_run' || ((github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion
-      == 'cancelled') && github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.repository.full_name
+      == 'cancelled') && github.event.workflow_run.run_attempt < 3 && github.event.workflow_run.repository.full_name
       == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -31,6 +31,7 @@ jobs:
         REPOSITORY: ${{ github.repository }}
         RUN_ID: ${{ github.event.workflow_run.id }}
         RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       run: |
         set -euo pipefail
         max_attempts=3
@@ -72,12 +73,12 @@ jobs:
         }
 
         if [ -n "${RUN_ID:-}" ]; then
-          retry_run "$RUN_ID" "$RUN_CONCLUSION" 1
+          retry_run "$RUN_ID" "$RUN_CONCLUSION" "$RUN_ATTEMPT"
           exit 0
         fi
         # GitHub sends no workflow_run event for runs that a workflow dispatched with
-        # GITHUB_TOKEN, such as the checks of an input update. Sweep for those, and for
-        # later attempts. Only the newest run of a workflow, branch and event still matters.
+        # GITHUB_TOKEN, such as the checks of an input update. Sweep for those.
+        # Only the newest run of a workflow, branch and event still matters.
         since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
         settled=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
         runs=$(gh api --paginate "repos/$REPOSITORY/actions/runs?per_page=100&created=%3E%3D$since" --jq '.workflow_runs[]' | jq -s .)

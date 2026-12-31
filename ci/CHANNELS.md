@@ -95,8 +95,8 @@ Required repository configuration:
   and publishes its success with the GitHub Actions token and Statuses write.
   `testWorkflow` names another workflow with that `test` job (default `pr-checks.yml`).
 - GitHub jobs that never got a hosted runner are retried by
-  `retry-unacquired-runners.yml`: at once, then by a sweep every two hours, up to
-  three attempts per run. Other failures in the run are never retried.
+  `retry-unacquired-runners.yml`, up to three attempts per run. A sweep every two
+  hours covers runs dispatched by a workflow. Other failures are never retried.
 - Release and retention jobs first read the cache's metadata with their own
   credential and stop when it is refused, instead of building without a cache.
 - Optional `UPDATE_TOKEN` is a repository-scoped app/PAT. With GITHUB_TOKEN,

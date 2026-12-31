@@ -206,12 +206,12 @@ retry_run() {
 }
 
 if [ -n "${RUN_ID:-}" ]; then
-  retry_run "$RUN_ID" "$RUN_CONCLUSION" 1
+  retry_run "$RUN_ID" "$RUN_CONCLUSION" "$RUN_ATTEMPT"
   exit 0
 fi
 # GitHub sends no workflow_run event for runs that a workflow dispatched with
-# GITHUB_TOKEN, such as the checks of an input update. Sweep for those, and for
-# later attempts. Only the newest run of a workflow, branch and event still matters.
+# GITHUB_TOKEN, such as the checks of an input update. Sweep for those.
+# Only the newest run of a workflow, branch and event still matters.
 since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
 settled=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
 runs=$(gh api --paginate "repos/$REPOSITORY/actions/runs?per_page=100&created=%3E%3D$since" --jq '.workflow_runs[]' | jq -s .)
@@ -236,8 +236,8 @@ def install_unacquired_retry(root, workflow_dir, write, repository=''):
 
     GitHub-hosted macOS jobs sometimes fail with "The job was not acquired by
     Runner of type hosted even after multiple attempts" before any step starts.
-    The first retry follows the run at once; a sweep every two hours makes later
-    ones and covers runs that a workflow dispatched, which send no event. No
+    GitHub gives up on a job after about 15 minutes, which spaces the attempts. A
+    sweep every two hours covers runs that a workflow dispatched: they send no event. No
     repository code is checked out or executed. A job with any started step is
     left alone, but it does not stop the retry of its unacquired siblings.
     """
@@ -259,13 +259,14 @@ def install_unacquired_retry(root, workflow_dir, write, repository=''):
         'jobs': {'retry': {
             'if': expr("github.event_name != 'workflow_run' || "
                        "((github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && "
-                       "github.event.workflow_run.run_attempt == 1 && "
+                       "github.event.workflow_run.run_attempt < 3 && "
                        "github.event.workflow_run.repository.full_name == github.repository)"),
             'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
             'steps': [{'name': 'Rerun only runner-acquisition failures',
                        'env': {'GH_TOKEN': expr('github.token'), 'REPOSITORY': expr('github.repository'),
                                'RUN_ID': expr('github.event.workflow_run.id'),
-                               'RUN_CONCLUSION': expr('github.event.workflow_run.conclusion')},
+                               'RUN_CONCLUSION': expr('github.event.workflow_run.conclusion'),
+                               'RUN_ATTEMPT': expr('github.event.workflow_run.run_attempt')},
                        'run': UNACQUIRED_RETRY}]}}})
 
 
@@ -794,8 +795,8 @@ Required repository configuration:
   and publishes its success with the GitHub Actions token and Statuses write.
   `testWorkflow` names another workflow with that `test` job (default `pr-checks.yml`).
 - GitHub jobs that never got a hosted runner are retried by
-  `retry-unacquired-runners.yml`: at once, then by a sweep every two hours, up to
-  three attempts per run. Other failures in the run are never retried.
+  `retry-unacquired-runners.yml`, up to three attempts per run. A sweep every two
+  hours covers runs dispatched by a workflow. Other failures are never retried.
 - Release and retention jobs first read the cache's metadata with their own
   credential and stop when it is refused, instead of building without a cache.
 - Optional `UPDATE_TOKEN` is a repository-scoped app/PAT. With GITHUB_TOKEN,
