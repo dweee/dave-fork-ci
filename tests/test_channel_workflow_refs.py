@@ -63,6 +63,21 @@ class ChannelWorkflowRefs(unittest.TestCase):
         return {name: json.loads((folder / (name + '.yml')).read_text().split('\n', 1)[1])
                 for name in names if (folder / (name + '.yml')).exists()}
 
+    def test_only_the_pin_job_after_promotion_can_write_the_cache(self):
+        for forge in ('github', 'forgejo'):
+            with self.subTest(forge=forge), tempfile.TemporaryDirectory() as directory:
+                jobs = self.generated(forge, directory)['release-channels']['jobs']
+            promote, pin = jobs['promote'], jobs['pin_advertised']
+            self.assertEqual(pin['needs'], ['promote'])
+            self.assertEqual(pin['if'], promote['if'])
+            self.assertIn('needs.test.outputs.revision', str(promote['steps'][0]))
+            self.assertNotIn('needs.test.outputs.revision', str(pin))
+            self.assertNotIn('CHANNEL_TOKEN', str(pin))
+            self.assertNotIn('NIKS3_WRITE_TOKEN', str(promote))
+            if forge == 'github':
+                self.assertEqual(pin['permissions'], {'contents': 'read', 'id-token': 'write'})
+                self.assertEqual(promote['permissions'], {'contents': 'write'})
+
     def test_install_initializes_monitor_config_and_preserves_existing_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             self.generated('forgejo', directory)

@@ -1424,6 +1424,37 @@ class RetentionPins(unittest.TestCase):
         for report in ['["someone-else.x86_64-linux.stable"]', '{"a": 1}', 'not json']:
             with self.subTest(report=report), self.assertRaises(ValueError): self.pin_with_report(report)
 
+    def pin_advertised(self, channel, report, **policy):
+        other = '/nix/store/' + 'n'*32 + '-release-roots'
+        records = {'a'*40: {'retention': {'x86_64-linux': self.MANIFEST, 'aarch64-linux': other}},
+                   'b'*40: {'retention': {'x86_64-linux': other}}}
+        self.selected = []
+        def run(*args, env=None):
+            self.selected.append(json.loads(Path(args[args.index('--pins')+1]).read_text()))
+            return report
+        with patch.object(c, 'policy', return_value={**self.RULES, 'targets': {'x86_64-linux': [], 'aarch64-linux': []}, **policy}), \
+                patch.object(c, 'release_ledger', return_value=(records, {'tested': 'a'*40, 'stable': 'b'*40})), \
+                patch.object(c, 'run', side_effect=run), contextlib.redirect_stdout(io.StringIO()) as output:
+            c.pin_advertised(channel)
+        return output.getvalue()
+
+    def test_promotion_pins_every_advertised_release_from_the_ledger(self):
+        self.assertIn('Pinned 3 of 3', self.pin_advertised('tested', '[]'))
+        self.assertEqual(set(self.selected[0]), {'dweee-fixture.x86_64-linux.tested', 'dweee-fixture.aarch64-linux.tested',
+                                                 'dweee-fixture.x86_64-linux.stable'})
+
+    def test_promotion_pins_systems_outside_the_current_targets(self):
+        # A cache-only system, and a release whose system the policy has since dropped.
+        for policy in [{'cacheOnlySystems': ['aarch64-linux']}, {}]:
+            with self.subTest(policy=policy):
+                self.assertIn('Pinned 3 of 3', self.pin_advertised('tested', '[]', targets={'x86_64-linux': []}, **policy))
+                self.assertIn('dweee-fixture.aarch64-linux.tested', self.selected[0])
+
+    def test_only_the_promoted_channel_must_still_be_cached(self):
+        stable = '["dweee-fixture.x86_64-linux.stable"]'
+        self.assertIn('::warning::', self.pin_advertised('tested', stable))
+        with self.assertRaises(c.CacheMissing): self.pin_advertised('stable', stable)
+
     def test_promotion_records_validated_retention_manifests(self):
         rules = {'targets': {'x86_64-linux': []}, 'remote': 'https://github.com/dweee/fixture.git',
                  'repository': 'dweee/fixture', 'branch': 'main'}
