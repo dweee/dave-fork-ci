@@ -4,6 +4,7 @@
   "inputCheckWorkflows": [
     "checks.yml"
   ],
+  "testWorkflow": "checks.yml",
   "submodules": false,
   "integrationInventory": false,
   "version": 1,

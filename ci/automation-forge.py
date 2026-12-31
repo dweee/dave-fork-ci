@@ -131,7 +131,15 @@ def report(rules):
     print('Updated the repository version-monitoring issue')
 
 
-PR_CHECKS = 'pr-checks.yml'
+DEFAULT_PR_CHECKS = 'pr-checks.yml'
+
+
+def pr_checks_workflow(rules):
+    """The workflow whose `test` job is the required check, unless the policy names another."""
+    workflow = rules.get('testWorkflow', DEFAULT_PR_CHECKS)
+    if not isinstance(workflow, str) or not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', workflow):
+        raise ValueError('Invalid test workflow')
+    return workflow
 INPUT_MARKER = '<!-- tracked-input-update -->'
 INPUT_FILES = ('flake.nix', 'flake.lock', 'nix/forks.json')
 # One long-lived branch and PR per repository, updated in place. Older releases
@@ -189,7 +197,7 @@ def pull_request_checks_started(rules, prefix, head, branch):
     token = os.environ.get('AUTOMATION_STATUS_TOKEN')
     if not token:
         raise ValueError('Missing GitHub Actions token')
-    for workflow in dict.fromkeys([PR_CHECKS, *(workflow for _, workflow in required_status_checks(rules))]):
+    for workflow in dict.fromkeys([pr_checks_workflow(rules), *(workflow for _, workflow in required_status_checks(rules))]):
         runs = api(rules, 'GET', prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
                    + '&branch=' + quote(branch, safe='') + '&event=pull_request&per_page=20', token=token).get('workflow_runs') or []
         newest = max(runs, key=lambda run: run['id'], default=None)
@@ -204,7 +212,8 @@ def dispatch_input_checks(rules, prefix, pr):
     branch, sha = pr['head']['ref'], pr['head']['sha']
     required = [workflow for _, workflow in required_status_checks(rules)]
     configured = list(dict.fromkeys([*rules.get('inputCheckWorkflows', []), *required]))
-    workflows = configured + ([] if PR_CHECKS in configured else [PR_CHECKS])
+    pr_workflow = pr_checks_workflow(rules)
+    workflows = configured + ([] if pr_workflow in configured else [pr_workflow])
     auth = {}
     if rules.get('updaterApp'):
         # The updater App's pushes start pull_request workflows without approval,
@@ -225,7 +234,7 @@ def dispatch_input_checks(rules, prefix, pr):
         endpoint = prefix + '/actions/workflows/' + workflow
         # A bot PR's unapproved pull_request run has run nothing; only a dispatched
         # run of these two counts as their checks.
-        own_runs = workflow in {PR_CHECKS, 'package-updates.yml', *required}
+        own_runs = workflow in {pr_workflow, 'package-updates.yml', *required}
         runs_endpoint = (endpoint + '/runs?head_sha=' + sha + '&per_page=20&branch=' + quote(branch, safe='')
                          + ('&event=workflow_dispatch' if own_runs else ''))
         try:
@@ -248,7 +257,7 @@ def dispatch_input_checks(rules, prefix, pr):
                     print('Retrying dispatch after a transient API failure in ' + str(delay) + 's',
                           file=sys.stderr, flush=True)
                     time.sleep(delay)
-            if workflow == PR_CHECKS and not rules.get('updaterApp'):
+            if workflow == pr_workflow and not rules.get('updaterApp'):
                 pr_checks = True
         except HTTPError as error:
             error.close()
@@ -283,7 +292,7 @@ def publish_input_status(rules, prefix, number, head, *, timeout=1800):
         post(context, 'failure', 'Not passed on the exact input update head', run)
         raise ValueError(message)
 
-    for context, workflow in [('test', PR_CHECKS), *required_status_checks(rules)]:
+    for context, workflow in [('test', pr_checks_workflow(rules)), *required_status_checks(rules)]:
         phase('wait-input-check')
         endpoint = (prefix + '/actions/workflows/' + workflow + '/runs?head_sha=' + head
                     + '&event=workflow_dispatch&branch=' + INPUT_BRANCH + '&per_page=20')

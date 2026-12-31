@@ -35,15 +35,22 @@ class HostedRunnerRetries(unittest.TestCase):
 
     def test_first_attempt_failures_and_cancellations_are_eligible(self):
         self.assertEqual(self.workflow['permissions'], {'actions': 'write', 'checks': 'read'})
+        minute, hours = self.workflow['on']['schedule'][0]['cron'].split(' ')[:2]
+        self.assertLess(int(minute), 60)
+        self.assertIn(hours, ('0-23/2', '1-23/2'))
+        self.assertIn("github.event_name != 'workflow_run'", self.job['if'])
         self.assertIn('Rust checks', self.workflow['on']['workflow_run']['workflows'])
         self.assertIn("github.event.workflow_run.conclusion == 'cancelled'", self.job['if'])
         self.assertIn("github.event.workflow_run.conclusion == 'failure'", self.job['if'])
         self.assertIn('github.event.workflow_run.run_attempt == 1', self.job['if'])
         self.assertIn('github.event.workflow_run.repository.full_name == github.repository', self.job['if'])
 
-    def retries(self, jobs, annotated, attempt=1, annotation_error=False, conclusion='failure'):
-        # Run the generated script with real jq. The gh stub serves first-attempt
-        # job pages and per-job annotations, and records each requested mutation.
+    def script(self, runs, annotated, annotation_error=False, live=None, event=None):
+        """Run the generated script with real jq against a stub `gh`; returns its rerun requests.
+
+        runs maps a run ID to (listing fields, jobs). `event` is the workflow_run ID, or
+        None for the sweep. `live` overrides what the last look at a run answers.
+        """
         fixture = '''
 gh() {
   if [[ "$1 $2" == "run rerun" ]]; then echo "request $*"; return; fi
@@ -51,26 +58,46 @@ gh() {
   shift
   if [[ "$1" == --paginate ]]; then shift; fi
   case "$1" in
-    "repos/org/repo/actions/runs/17/attempts/1/jobs?per_page=100") jq -c '.[]' <<< "$JOBS" ;;
+    repos/org/repo/actions/runs\\?*) jq -c '.[] | .run' <<< "$RUNS" ;;
+    repos/org/repo/actions/runs/*/attempts/*/jobs*)
+      id=${1#repos/org/repo/actions/runs/}; id=${id%%/*}
+      attempt=${1#*/attempts/}; attempt=${attempt%%/*}
+      jq -ce --arg id "$id" --argjson attempt "$attempt" '.[$id] | select(.run.run_attempt == $attempt) | .jobs[]' <<< "$RUNS" ;;
     repos/org/repo/check-runs/*/annotations)
       if [[ "$ANNOTATION_ERROR" == 1 ]]; then return 22; fi
       id=${1#repos/org/repo/check-runs/}
       if jq -e --argjson id "${id%/annotations}" 'index($id) != null' <<< "$ANNOTATED" >/dev/null; then
         echo "The job was not acquired by Runner of type hosted even after multiple attempts"
       fi ;;
-    repos/org/repo/actions/runs/17) echo "$ATTEMPT" ;;
+    repos/org/repo/actions/runs/*)
+      id=${1##*/}
+      if [[ -n "$LIVE" ]]; then echo "$LIVE"; else jq -r --arg id "$id" '.[$id].run | "\\(.status) \\(.run_attempt)"' <<< "$RUNS"; fi ;;
     *) echo "unexpected gh call $*" >&2; return 1 ;;
   esac
 }
 '''
-        records = [dict(id=i, conclusion=conclusion, steps=steps)
-                   for i, (conclusion, steps) in enumerate(jobs, 1)]
-        env = dict(os.environ, REPOSITORY='org/repo', RUN_ID='17', RUN_CONCLUSION=conclusion, JOBS=json.dumps(records),
-                   ANNOTATED=json.dumps(annotated), ATTEMPT=str(attempt),
-                   ANNOTATION_ERROR=str(int(annotation_error)))
+        records = {}
+        for number, (fields, jobs) in runs.items():
+            run = dict({'id': number, 'workflow_id': number, 'head_branch': 'b', 'event': 'schedule', 'status': 'completed',
+                        'conclusion': 'failure', 'run_attempt': 1, 'updated_at': '2020-01-01T00:00:00Z'}, **fields)
+            records[str(number)] = {'run': run, 'jobs': jobs}
+        env = dict(os.environ, REPOSITORY='org/repo', RUNS=json.dumps(records), ANNOTATED=json.dumps(annotated),
+                   ANNOTATION_ERROR=str(int(annotation_error)), LIVE=live or '')
+        if event is None:
+            env.update(RUN_ID='', RUN_CONCLUSION='')
+        else:
+            env.update(RUN_ID=str(event), RUN_CONCLUSION=records[str(event)]['run']['conclusion'])
         result = subprocess.run(['bash', '-c', fixture + self.job['steps'][0]['run']],
-                                env=env, capture_output=True, text=True, check=True)
+                                env=env, capture_output=True, text=True)
+        self.returncode, self.output = result.returncode, result.stdout + result.stderr
         return [line for line in result.stdout.splitlines() if line.startswith('request ')]
+
+    def retries(self, jobs, annotated, live=None, annotation_error=False, conclusion='failure'):
+        records = [dict(id=i, conclusion=result, steps=steps) for i, (result, steps) in enumerate(jobs, 1)]
+        requests = self.script({17: ({'conclusion': conclusion}, records)}, annotated, annotation_error, live, event=17)
+        if not annotation_error:
+            self.assertEqual(self.returncode, 0, self.output)
+        return requests
 
     def test_only_retry_confirmed_acquisition_failures(self):
         cancelled = ('cancelled', [])
@@ -87,23 +114,55 @@ gh() {
         # and carried the completed plan into attempt two without executing it.
         self.assertEqual(self.retries([('success', [{}]), cancelled, cancelled, ('skipped', [])], [2, 3]),
                          ['request run rerun 17 --repo org/repo --failed'])
-        self.assertEqual(self.retries([cancelled], [1], attempt=2), [])
-        for other in (cancelled, failed, ('cancelled', [{}]), ('failure', [{}]), ('timed_out', [])):
-            with self.subTest(other=other):
-                self.assertEqual(self.retries([cancelled, other], [1]), [])
+        for live in ('completed 2', 'in_progress 1', 'queued 2'):
+            self.assertEqual(self.retries([cancelled], [1], live=live), [])
         self.assertEqual(self.retries([('failure', [{}])], [1]), [])
+        self.assertEqual(self.retries([cancelled], []), [])  # a person cancelled it
+
+    def test_an_unrelated_failure_neither_blocks_the_retry_nor_is_retried(self):
+        for other in [('failure', [{}]), ('cancelled', [{}]), ('timed_out', []), ('failure', [])]:
+            for conclusion in ('failure', 'cancelled'):
+                with self.subTest(other=other, conclusion=conclusion):
+                    # Only the unacquired job is named; --failed would replay the other one.
+                    self.assertEqual(self.retries([other, ('cancelled', []), ('cancelled', [])], [2, 3], conclusion=conclusion),
+                                     ['request run rerun --job 2 --repo org/repo'])
 
     def test_annotation_api_error_fails_the_retry_workflow(self):
-        with self.assertRaises(subprocess.CalledProcessError) as error:
-            self.retries([('cancelled', [])], [], annotation_error=True)
-        self.assertEqual(error.exception.returncode, 22)
+        self.assertEqual(self.retries([('cancelled', [])], [], annotation_error=True), [])
+        self.assertEqual(self.returncode, 22)
 
     def test_multiple_cancellations_do_not_replay_a_publisher(self):
         for prior in ('success', 'neutral'):
-            with self.subTest(prior=prior), self.assertRaises(subprocess.CalledProcessError) as error:
-                self.retries([(prior, [{}]), ('cancelled', []), ('cancelled', [])], [2, 3], conclusion='cancelled')
-            self.assertIn('Review before retrying unacquired jobs [2,3]', error.exception.stdout)
-            self.assertNotIn('request run rerun', error.exception.stdout)
+            with self.subTest(prior=prior):
+                self.assertEqual(self.retries([(prior, [{}]), ('cancelled', []), ('cancelled', [])], [2, 3], conclusion='cancelled'),
+                                 ['request run rerun --job 2 --repo org/repo'])
+
+    def test_sweep_covers_dispatched_runs_and_bounds_the_attempts(self):
+        def job(number):
+            return [dict(id=number, conclusion='cancelled', steps=[])]
+        recent = '2999-01-01T00:00:00Z'
+        runs = {
+            1: ({'event': 'workflow_dispatch'}, job(11)),
+            2: ({'run_attempt': 2}, job(12)),
+            3: ({'run_attempt': 3}, job(13)),                   # out of attempts
+            4: ({'updated_at': recent}, job(14)),               # not spaced out yet
+            5: ({'status': 'in_progress', 'conclusion': None}, job(15)),
+            6: ({'workflow_id': 60}, job(16)),                  # superseded by 7
+            7: ({'workflow_id': 60, 'conclusion': 'success'}, job(17)),
+            8: ({'conclusion': 'action_required'}, job(18)),
+        }
+        self.assertEqual(self.script(runs, list(range(11, 19))),
+                         ['request run rerun --job 11 --repo org/repo', 'request run rerun --job 12 --repo org/repo'])
+        self.assertEqual(self.returncode, 0, self.output)
+        self.assertEqual(self.script({}, []), [])
+        self.assertEqual(self.returncode, 0, self.output)
+
+    def test_sweep_reports_a_run_it_cannot_read_and_checks_the_rest(self):
+        good = [dict(id=11, conclusion='cancelled', steps=[])]
+        requests = self.script({1: ({}, []), 2: ({}, good)}, [11])  # the stub fails for an empty job list
+        self.assertEqual(requests, ['request run rerun --job 11 --repo org/repo'])
+        self.assertEqual(self.returncode, 1)
+        self.assertIn('::warning::Could not check run 1', self.output)
 
 
 class Categories(unittest.TestCase):
