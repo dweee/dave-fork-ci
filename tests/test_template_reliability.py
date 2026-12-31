@@ -156,8 +156,9 @@ gh() {
             6: ({'workflow_id': 60}, job(16)),                  # superseded by 7
             7: ({'workflow_id': 60, 'conclusion': 'success'}, job(17)),
             8: ({'conclusion': 'action_required'}, job(18)),
+            9: ({'path': '.github/workflows/retry-unacquired-runners.yml'}, job(19)),  # this workflow
         }
-        self.assertEqual(self.script(runs, list(range(11, 19))),
+        self.assertEqual(self.script(runs, list(range(11, 20))),
                          ['request run rerun --job 11 --repo org/repo', 'request run rerun --job 12 --repo org/repo'])
         self.assertEqual(self.returncode, 0, self.output)
         self.assertEqual(self.script({}, []), [])

@@ -83,7 +83,8 @@ jobs:
         settled=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
         runs=$(gh api --paginate "repos/$REPOSITORY/actions/runs?per_page=100&created=%3E%3D$since" --jq '.workflow_runs[]' | jq -s .)
         candidates=$(jq -r --arg settled "$settled" --argjson max "$max_attempts" '
-          group_by([.workflow_id, .head_branch, .event]) | map(max_by(.id)) | .[]
+          map(select((.path // "") | endswith("/retry-unacquired-runners.yml") | not))
+          | group_by([.workflow_id, .head_branch, .event]) | map(max_by(.id)) | .[]
           | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled"))
           | select(.run_attempt < $max and .updated_at < $settled)
           | "\(.id) \(.conclusion) \(.run_attempt)"' <<< "$runs")
