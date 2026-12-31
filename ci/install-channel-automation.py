@@ -41,6 +41,7 @@ APP_TOKEN = 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a7693
 UPLOAD_ARTIFACT = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'
 INSTALL = 'DeterminateSystems/determinate-nix-action@92957199488000b908fdad19f63711000965d8f3'
+READER_CHECK = 'Stop early unless the cache serves this reader'
 HOSTED_CLEANUP = 'wimpysworld/nothing-but-nix@c42920bb7515b766b1c69f5db46cb13124270f7e'
 INTEL_DARWIN_INSTALL = 'nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c'
 # Paths that cannot change a built package. A repository that sets
@@ -154,55 +155,92 @@ def release_cron(repository):
 
 
 def updates_cron(repository):
-    _, _, offset, minute = schedule_slots(repository)
-    return f'{minute} ' + ','.join(str(offset + 6 * slot) for slot in range(4)) + ' * * *'
+    hour, _, offset, minute = schedule_slots(repository)
+    # Run once daily (staggered UTC hour) rather than 6-hourly to avoid runner queue storms.
+    daily_hour = (hour + offset + 3) % 24
+    return f'{minute} {daily_hour} * * *'
+
+
+def retry_cron(repository):
+    digest = hashlib.sha256(('retry:' + repository).encode()).digest()
+    return f'{digest[0] % 60} {digest[1] % 2}-23/2 * * *'
 
 
 UNACQUIRED_RETRY = '''set -euo pipefail
-run="repos/$REPOSITORY/actions/runs/$RUN_ID"
-jobs=$(gh api --paginate "$run/attempts/1/jobs?per_page=100" --jq '.jobs[]' | jq -s .)
-# GitHub reports a job that never got a hosted runner as cancelled (or failed) with no steps.
-unacquired='[]'
-for id in $(jq -r '.[] | select((.conclusion == "failure" or .conclusion == "cancelled") and (.steps | length) == 0) | .id' <<< "$jobs"); do
-  messages=$(gh api --paginate "repos/$REPOSITORY/check-runs/$id/annotations" --jq '.[].message')
-  if grep -Fq 'was not acquired by Runner' <<< "$messages"; then
-    unacquired=$(jq -c --argjson id "$id" '. + [$id]' <<< "$unacquired")
+max_attempts=3
+
+# Only select jobs that never got a runner. GitHub can also rerun their dependents.
+retry_run() {
+  local run_id=$1 conclusion=$2 attempt=$3 run jobs unacquired messages count other live id
+  run="repos/$REPOSITORY/actions/runs/$run_id"
+  jobs=$(gh api --paginate "$run/attempts/$attempt/jobs?per_page=100" --jq '.jobs[]' | jq -s .)
+  # GitHub reports a job that never got a hosted runner as cancelled (or failed) with no steps.
+  unacquired='[]'
+  for id in $(jq -r '.[] | select((.conclusion == "failure" or .conclusion == "cancelled") and (.steps | length) == 0) | .id' <<< "$jobs"); do
+    messages=$(gh api --paginate "repos/$REPOSITORY/check-runs/$id/annotations" --jq '.[].message')
+    if grep -Fq 'was not acquired by Runner' <<< "$messages"; then
+      unacquired=$(jq -c --argjson id "$id" '. + [$id]' <<< "$unacquired")
+    fi
+  done
+  count=$(jq length <<< "$unacquired")
+  other=$(jq --argjson ids "$unacquired" '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | select(.id | IN($ids[]) | not)] | length' <<< "$jobs")
+  echo "run $run_id attempt $attempt: never acquired a runner: $count; other unsuccessful jobs: $other"
+  if [ "$count" -eq 0 ]; then
+    return 0
   fi
-done
-count=$(jq length <<< "$unacquired")
-other=$(jq --argjson ids "$unacquired" '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | select(.id | IN($ids[]) | not)] | length' <<< "$jobs")
-echo "never acquired a runner: $count; other unsuccessful jobs: $other"
-if [ "$count" -eq 0 ] || [ "$other" -gt 0 ]; then
+  # Somebody may have retried the run since it was listed.
+  live=$(gh api "$run" --jq '"\\(.status) \\(.run_attempt)"')
+  if [ "$live" != "completed $attempt" ]; then
+    return 0
+  fi
+  if [ "$count" -gt 1 ] && [ "$other" -eq 0 ] && [ "$conclusion" = failure ]; then
+    gh run rerun "$run_id" --repo "$REPOSITORY" --failed
+  elif [ "$count" -gt 1 ] && ! jq -e --argjson ids "$unacquired" 'any(.[]; .conclusion != "skipped" and (.id | IN($ids[]) | not))' <<< "$jobs" >/dev/null; then
+    # A cancelled run has no failed jobs to select, but nothing in it ran either.
+    gh run rerun "$run_id" --repo "$REPOSITORY"
+  else
+    # GitHub accepts one job per retry. A later attempt can pick up another.
+    gh run rerun --job "$(jq -r '.[0]' <<< "$unacquired")" --repo "$REPOSITORY"
+  fi
+}
+
+if [ -n "${RUN_ID:-}" ]; then
+  retry_run "$RUN_ID" "$RUN_CONCLUSION" "$RUN_ATTEMPT"
   exit 0
 fi
-# A delayed completion event can arrive after somebody has already retried.
-attempt=$(gh api "$run" --jq '.run_attempt')
-if [ "$attempt" != 1 ]; then
-  exit 0
-fi
-if [ "$count" -eq 1 ]; then
-  gh run rerun --job "$(jq -r '.[0]' <<< "$unacquired")" --repo "$REPOSITORY"
-elif [ "$RUN_CONCLUSION" = cancelled ] && jq -e 'any(.[]; .conclusion == "cancelled")' <<< "$jobs" >/dev/null; then
-  # GitHub only accepts one job ID per retry. Requeue the run once so every
-  # cancelled sibling gets a runner, provided no completed work is replayed.
-  if jq -e --argjson ids "$unacquired" 'any(.[]; .conclusion != "skipped" and (.id | IN($ids[]) | not))' <<< "$jobs" >/dev/null; then
-    echo "::error::Run $RUN_ID has completed work. Review before retrying unacquired jobs $unacquired."
-    exit 1
-  fi
-  gh run rerun "$RUN_ID" --repo "$REPOSITORY"
-else
-  gh run rerun "$RUN_ID" --repo "$REPOSITORY" --failed
-fi
+# GitHub sends no workflow_run event for runs that a workflow dispatched with
+# GITHUB_TOKEN, such as the checks of an input update. Sweep for those.
+# Only sweep reviewed workflows. A job retry can replay a downstream publisher.
+# Compare the full API path, never a display name or suffix.
+[ "$SWEEP_WORKFLOWS" != '[]' ] || exit 0
+since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+settled=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+runs=$(gh api --paginate "repos/$REPOSITORY/actions/runs?per_page=100&created=%3E%3D$since" --jq '.workflow_runs[]' | jq -s .)
+candidates=$(jq -r --arg settled "$settled" --argjson max "$max_attempts" --argjson allowed "$SWEEP_WORKFLOWS" '
+  group_by([.workflow_id, .head_branch, .event]) | map(max_by(.id)) | .[]
+  | select(.path as $path | any($allowed[]; . == $path))
+  | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled"))
+  | select(.run_attempt < $max and .updated_at < $settled)
+  | "\\(.id) \\(.conclusion) \\(.run_attempt)"' <<< "$runs")
+broken=0
+while read -r id conclusion attempt; do
+  [ -n "$id" ] || continue
+  # In the background so that `set -e` still applies inside; one bad run must not hide the rest.
+  retry_run "$id" "$conclusion" "$attempt" < /dev/null &
+  wait $! || { echo "::warning::Could not check run $id for a retry"; broken=1; }
+done <<< "$candidates"
+exit "$broken"
 '''
 
 
-def install_unacquired_retry(root, workflow_dir, write):
-    """Rerun, once, a GitHub run whose every failed job never got a hosted runner.
+def install_unacquired_retry(root, workflow_dir, write, repository='', *, sweep_paths=()):
+    """Rerun GitHub jobs that never got a hosted runner, up to three attempts per run.
 
     GitHub-hosted macOS jobs sometimes fail with "The job was not acquired by
     Runner of type hosted even after multiple attempts" before any step starts.
-    No repository code is checked out or executed; a failure with any started
-    step, or a second attempt, is left alone.
+    GitHub gives up on a job after about 15 minutes, which spaces the attempts. A
+    sweep every two hours covers dispatched runs of the explicitly allowed
+    workflows. The workflow_run trigger still uses the repository's workflow names.
     """
     names = []
     for path in sorted(workflow_dir.glob('*.y*ml')):
@@ -216,17 +254,21 @@ def install_unacquired_retry(root, workflow_dir, write):
         return
     write('retry-unacquired-runners.yml', {
         'name': 'Retry unacquired runners',
-        'on': {'workflow_run': {'workflows': sorted(set(names)), 'types': ['completed']}},
+        'on': {'workflow_run': {'workflows': sorted(set(names)), 'types': ['completed']},
+               'schedule': [{'cron': retry_cron(repository)}], 'workflow_dispatch': {}},
         'permissions': {'actions': 'write', 'checks': 'read'},
         'jobs': {'retry': {
-            'if': expr("(github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && "
-                       "github.event.workflow_run.run_attempt == 1 && "
-                       "github.event.workflow_run.repository.full_name == github.repository"),
+            'if': expr("github.event_name != 'workflow_run' || "
+                       "((github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && "
+                       "github.event.workflow_run.run_attempt < 3 && "
+                       "github.event.workflow_run.repository.full_name == github.repository)"),
             'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
             'steps': [{'name': 'Rerun only runner-acquisition failures',
                        'env': {'GH_TOKEN': expr('github.token'), 'REPOSITORY': expr('github.repository'),
+                               'SWEEP_WORKFLOWS': json.dumps(sweep_paths),
                                'RUN_ID': expr('github.event.workflow_run.id'),
-                               'RUN_CONCLUSION': expr('github.event.workflow_run.conclusion')},
+                               'RUN_CONCLUSION': expr('github.event.workflow_run.conclusion'),
+                               'RUN_ATTEMPT': expr('github.event.workflow_run.run_attempt')},
                        'run': UNACQUIRED_RETRY}]}}})
 
 
@@ -275,6 +317,9 @@ def install(args):
     workflows = config.get('inputCheckWorkflows', [])
     if not isinstance(workflows, list) or any(not isinstance(w, str) or not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', w) for w in workflows):
         raise SystemExit('inputCheckWorkflows must contain workflow filenames')
+    test_workflow = config.get('testWorkflow', 'pr-checks.yml')
+    if not isinstance(test_workflow, str) or not re.fullmatch(r'[A-Za-z0-9_-]+[.]ya?ml', test_workflow):
+        raise SystemExit('testWorkflow must be a workflow filename')
     release_push_paths = config.get('releasePushPaths')
     if release_push_paths is not None:
         if (not isinstance(release_push_paths, list) or not release_push_paths
@@ -427,6 +472,11 @@ def install(args):
     def cleanup_reader():
         cmd = python('ci/configure-niks3.py --cleanup', readonly=True)
         return cmd if github else f'if [ -f flake.nix ] && [ -f ci/configure-niks3.py ]; then {cmd}; fi'
+    # Only these single-job, read-only checks are safe to replay. Keep the
+    # allowlist independent of testWorkflow, inputCheckWorkflows and file discovery.
+    sweep_paths = []
+    if args.repository == 'dweee/dave-fork-ci':
+        sweep_paths.append('.github/workflows/checks.yml')
     source_only = not (root / 'flake.nix').exists()
     if not config.get('targets'):
         previous = workflow_dir / 'release-channels.yml'
@@ -439,6 +489,7 @@ def install(args):
                 'run': python('ci/test-release-channel.py')+'\n'+python('ci/test-push-niks3.py')+'\n'+python('ci/test-update-automation.py')+'\n'+python('ci/release-channel.py policy')}]
             write('automation-checks.yml', {'name': 'Automation checks', 'on': {'push': {'branches':[args.branch]},
                 'pull_request':{}, 'workflow_dispatch':{}}, 'permissions':{'contents':'read'}, 'jobs':{'test':checks}})
+            sweep_paths.append('.github/workflows/automation-checks.yml')
     if config.get('targets'):
         test = job(None if github else 'nix-light')
         test['timeout-minutes'] = 30
@@ -474,6 +525,7 @@ def install(args):
                  **({} if github else {'env': {'NIKS3_READ_NETRC': expr('secrets.FLAKEY_NIKS3_READ_NETRC'),
                                                'NIKS3_WRITE_TOKEN': expr('secrets.FLAKEY_NIKS3_WRITE_TOKEN')}}),
                  'run': python('ci/configure-niks3.py' + (' --oidc' if github else ''))},
+                {'name': READER_CHECK, 'run': python('ci/configure-niks3.py --probe')},
                 {'name': 'Build complete inventory, checkpoint closures, verify signed cache metadata, pin release', 'id': 'release',
                  # GitHub: one live progress check run. Forgejo: read-only
                  # ledger access for the retention pins.
@@ -517,6 +569,7 @@ def install(args):
                 {'name': 'Configure job-local private reader',
                  **({} if github else {'env': {'NIKS3_READ_NETRC': expr('secrets.FLAKEY_NIKS3_READ_NETRC')}}),
                  'run': python('ci/configure-niks3.py' + (' --oidc' if github else ''))},
+                {'name': READER_CHECK, 'run': python('ci/configure-niks3.py --probe')},
                 {'name': 'Verify advertised/recent releases independently of current builds',
                  'env': {'SOURCE_TOKEN': expr('github.token')},
                  'run': python('ci/release-channel.py retain --system '+system)},
@@ -555,6 +608,26 @@ def install(args):
             promoter['steps'].append({'name':'Remove cache reader', 'if':expr('always()'),
                 'run':cleanup_reader()})
         jobs['promote'] = promoter
+        # A separate job, so that the job which can move branches and tags never
+        # holds cache write access, and the one which can write the cache only
+        # reads the repository. It runs the workflow's own helpers: a dispatched
+        # `revision` can predate this command, and the tags decide what is pinned.
+        pinner = job()
+        pinner['timeout-minutes'] = 30
+        pinner.update(needs=['promote'], **{'if': expr("github.event_name != 'pull_request' && " + trusted_ref)})
+        if github:
+            pinner['permissions'] = {'contents': 'read', 'id-token': 'write'}
+        pinner['steps'] = checkout()+bootstrap(runner=pinner['runs-on'])+[
+            {'name': 'Configure job-local private cache reader',
+             **({} if github else {'env': {'NIKS3_READ_NETRC': expr('secrets.FLAKEY_NIKS3_READ_NETRC'),
+                                           'NIKS3_WRITE_TOKEN': expr('secrets.FLAKEY_NIKS3_WRITE_TOKEN')}}),
+             'run': python('ci/configure-niks3.py' + (' --oidc' if github else ''))},
+            {'name': 'Install pinned Niks3 publisher', 'run': shell('bash ci/install-niks3.sh')},
+            {'name': 'Pin the advertised releases',
+             'env': {'SOURCE_TOKEN': expr('github.token'), 'CHANNEL': expr("inputs.channel || 'tested'")},
+             'run': python('ci/release-channel.py pin-advertised --channel "$CHANNEL"')},
+            {'name': 'Remove cache reader', 'if': expr('always()'), 'run': cleanup_reader()}]
+        jobs['pin_advertised'] = pinner
         triggers = {
             'push': {'branches': [args.branch]},
             'schedule': [{'cron': release_cron_override or release_cron(args.repository)}],
@@ -581,6 +654,7 @@ def install(args):
         write('pr-checks.yml', {'name': 'PR automation checks',
             'on': {'pull_request': {}, **({'workflow_dispatch': {}} if github else {})},
             'permissions': {'contents': 'read'}, 'jobs': {'test': pr_test}})
+        sweep_paths.append('.github/workflows/pr-checks.yml')
     monitor = job(None if github else 'nix-light')
     monitor['if'] = expr(trusted_ref)
     monitor['timeout-minutes'] = 120
@@ -649,7 +723,7 @@ def install(args):
           'permissions': {'contents': 'read'} if github else {'contents': 'write', 'issues': 'write', 'pull-requests': 'write'},
           'concurrency': {'group': 'scheduled-input-updates', 'cancel-in-progress': False}, 'jobs': jobs})
     if github:
-        install_unacquired_retry(root, workflow_dir, write)
+        install_unacquired_retry(root, workflow_dir, write, args.repository, sweep_paths=sweep_paths)
     if not github and not source_only:
         print('Next: grant the restricted updater account write access to ' + args.repository +
               ' (idempotent, needs an admin token): ci/ensure-updater-access.py --repository ' + args.repository)
@@ -689,22 +763,25 @@ window unless a pin names them. Each build writes a small `release-roots`
 manifest per system (a store path whose references are exactly the release
 roots), pushes it pinned as `<owner>-<name>.<system>.candidate`, and the
 release tag records it under `retention`. Before that, the build re-pins the
-advertised `tested`/`stable` releases and the three newest tags per channel
-under fixed role names (`.tested`, `.stable`, `.tested-recent-1` ...). Pins
-are only created or moved, never deleted; a moved pin returns its previous
-closure to the normal push-age window. A pin failure fails the build, so the
-channel does not advance. Releases tagged before manifests existed are kept
-only by the push-age window until they leave the recovery set.
+advertised `tested`/`stable` releases under fixed role names (`.tested`,
+`.stable`). Pins are only created or moved, never deleted; a moved pin returns
+its previous closure to the normal push-age window, so an older tag is a source
+selection and not a cached release. A pin failure fails the build, so the
+channel does not advance. The one exception is an advertised release that Niks3
+has already collected: the build warns and continues, because only a new release
+can replace it, while the daily audit keeps failing. Releases tagged before
+manifests existed are kept only by the push-age window. A separate job moves the
+same pins right after each promotion, from the tags just published.
 
-The daily full run also verifies the advertised tested/stable revisions and the
-three newest tags per channel against their original build proofs, without
+The daily full run also verifies the advertised tested/stable revisions
+against their original build proofs, without
 source builds. It reads and hashes every NAR, so it is the content audit; it
 does not gate promotion. Historical helper code is never executed. No release
 or cache objects are deleted by this automation. Older tags remain immutable
 source selections, but only this bounded recovery set is pinned and actively
 rechecked; cache uptime is still monitored separately.
 
-Every six hours, the updater resolves `tracking-inputs.json`, uses Nix to write
+Once a day, the updater resolves `tracking-inputs.json`, uses Nix to write
 the lock, pins Git sources exactly in flake.nix and evaluates. Changed pins go
 to one `automation/input-updates` branch and PR per repository, updated in place.
 On Forgejo that PR squash-merges itself once the required checks pass
@@ -746,6 +823,15 @@ Required repository configuration:
   restricted to the trusted source branch. The updater requires Actions write.
   It waits for the dispatched PR checks workflow’s `test` job on the exact head
   and publishes its success with the GitHub Actions token and Statuses write.
+  `testWorkflow` names another workflow with that `test` job (default `pr-checks.yml`).
+- GitHub jobs that never got a hosted runner are retried by
+  `retry-unacquired-runners.yml`, up to three attempts per run. Scheduled and
+  manual sweeps only consider the generated read-only `pr-checks.yml` or
+  `automation-checks.yml` and the controller's own `checks.yml`. GitHub also
+  reruns dependent jobs, so review the entire workflow before adding a path.
+  The separate `workflow_run` trigger still handles immediate retries.
+- Release and retention jobs first read the cache's metadata with their own
+  credential and stop when it is refused, instead of building without a cache.
 - Optional `UPDATE_TOKEN` is a repository-scoped app/PAT. With GITHUB_TOKEN,
   GitHub requires approval before the pull_request workflow runs.
 - `updaterApp: true` (GitHub only) opens the input update PR as a GitHub App, so its
@@ -768,10 +854,9 @@ Required repository configuration:
   Linux retention job runs on braco, which executes one job at a time: it queues
   behind other repositories' aarch64 jobs.
 - Schedules keep their cadence (release channels nightly unless overridden by
-  optional `releaseCron`, input updates every six hours) and start at a
+  optional `releaseCron`, input updates daily) and start at a
   per-repository offset derived from a SHA-256 of `owner/name`: release
-  channels at a minute of the UTC day (00:00-23:59), input updates at a
-  minute in each six-hour slot starting at hour 0-5 UTC. The offset is stable,
+  channels and input updates each at a minute of the UTC day. The offset is stable,
   so repositories no longer fire in the same minute. Optional
   `releasePushPaths` restricts `release-channels.yml` push triggers to matching
   paths (for example `flake.nix`, `flake.lock`, and `ci/channels.json` when

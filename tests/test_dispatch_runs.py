@@ -25,6 +25,25 @@ class DispatchRuns(unittest.TestCase):
                 forge.dispatch_input_checks({'forge': 'github'}, '/repos/o/r', {'head': {'ref': 'b', 'sha': 'a' * 40}})
                 self.assertEqual(bool(posted), dispatched)
 
+    def test_the_policy_can_name_the_workflow_that_holds_the_test_job(self):
+        for rules, workflow in [({}, 'pr-checks.yml'), ({'testWorkflow': 'checks.yml'}, 'checks.yml')]:
+            posted = []
+
+            def api(rules, method, endpoint, data=None):
+                if method == 'POST':
+                    posted.append(endpoint)
+                return {'workflow_runs': []}
+
+            with self.subTest(workflow), patch.object(forge, 'api', side_effect=api):
+                # True tells the caller to copy the result of `test` to a commit status.
+                self.assertTrue(forge.dispatch_input_checks(
+                    {'forge': 'github', 'inputCheckWorkflows': ['checks.yml'], **rules},
+                    '/repos/o/r', {'head': {'ref': 'b', 'sha': 'a' * 40}}))
+                self.assertIn('/repos/o/r/actions/workflows/' + workflow + '/dispatches', posted)
+                self.assertEqual(len(posted), len({'checks.yml', workflow}))
+        with self.assertRaises(ValueError):
+            forge.pr_checks_workflow({'testWorkflow': '../x.yml'})
+
 
 if __name__ == '__main__':
     unittest.main()

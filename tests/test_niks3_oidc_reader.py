@@ -1,6 +1,6 @@
 """Exercise OIDC cache credentials without real tokens, network, or workers."""
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import importlib.util
 import io
@@ -12,9 +12,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -77,6 +78,58 @@ class Niks3OIDCReader(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as output:
                 self.reader.configure(oidc=True)
         return token, request, output.getvalue()
+
+    def probe(self, answers):
+        """Run the reader check against scripted answers; returns (requests, sleeps)."""
+        self.configure()
+        os.environ.update({"NIKS3_READ_URL": "https://niks3.monke.fail/oidc",
+                           "NIKS3_NETRC_FILE": str(self.directory / "netrc")})
+        requests, sleeps, answers = [], [], iter(answers)
+
+        def answer(request, timeout):
+            requests.append(request)
+            value = next(answers)
+            if isinstance(value, int):
+                raise HTTPError(request.full_url, value, "fixture", {}, io.BytesIO())
+            if isinstance(value, Exception):
+                raise value
+            return io.BytesIO(value)
+
+        opener = SimpleNamespace(open=answer)
+        with patch.object(self.reader, "build_opener", return_value=opener) as build, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            try:
+                self.reader.probe(sleeps.append)
+            finally:
+                self.probed = requests, sleeps
+        build.assert_called_once_with(self.reader.NoRedirect)
+        return requests, sleeps
+
+    def test_reader_check_authenticates_to_the_oidc_route(self):
+        requests, sleeps = self.probe([b"StoreDir: /nix/store\n"])
+        self.assertEqual(requests[0].full_url, "https://niks3.monke.fail/oidc/nix-cache-info")
+        user, _, password = netrc.netrc(str(self.directory / "netrc")).authenticators("niks3.monke.fail")
+        self.assertEqual(base64.b64decode(requests[0].get_header("Authorization").split()[1]).decode(), user + ":" + password)
+        self.assertEqual(sleeps, [])
+
+    def test_refused_reader_stops_at_once_and_outages_are_waited_out(self):
+        for status in (401, 403, 404, 302):
+            with self.subTest(status=status), self.assertRaises(self.reader.ReaderRejected):
+                self.probe([status])
+            self.assertEqual(self.probed[1], [])
+        _, sleeps = self.probe([503, URLError("unexpected eof"), ConnectionResetError(), b"StoreDir: /nix/store"])
+        self.assertEqual(sleeps, [10, 30, 60])
+        with self.assertRaises(self.reader.ReaderRejected):
+            self.probe([502] * 5)
+        self.assertEqual(self.probed[1], [10, 30, 60, 120])
+        with self.assertRaises(self.reader.ReaderRejected):
+            self.probe([b"<html>"])
+
+    def test_reader_check_refuses_other_origins_and_redirects(self):
+        self.assertIsNone(self.reader.NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.invalid"))
+        os.environ.update({"NIKS3_READ_URL": "https://example.invalid", "NIKS3_NETRC_FILE": "/nonexistent"})
+        with self.assertRaises(ValueError):
+            self.reader.probe()
 
     def test_trusted_initial_reader_uses_oidc_url_and_only_intended_host(self):
         token, request, _ = self.configure()
