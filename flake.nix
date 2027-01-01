@@ -1,6 +1,6 @@
 {
   description = "Regression checks for the guarded public fork CI controller";
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/2996381a2e5e795cb45c4fa0d24255d4684a71f1";
   outputs =
     { self, nixpkgs }:
     let
